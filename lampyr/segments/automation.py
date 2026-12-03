@@ -105,26 +105,40 @@ class AutomationSegment(Segment):
                 or not math.isfinite(retry_interval) or retry_interval <= 0):
             raise ValueError("retry_interval must be a finite positive number")
         self.classify_jobs()
+        self.log_debug(
+            f'Starting job discovery: {len(self._colonyjobs)} colony, '
+            f'{len(self._arbitraryjobs)} arbitrary, {len(self._sessionjobs)} session jobs; '
+            f'retry interval {retry_interval:g} seconds')
         yielded_colonyjobs = set()
         attempted_arbitraryjobs = set()
         visited_sessions = set()
+        pass_number = 0
         while True:
+            pass_number += 1
+            self.log_debug(f'Starting job discovery pass {pass_number}')
             try:
                 yield from self._request_newjob_pass(
                     yielded_colonyjobs, attempted_arbitraryjobs, visited_sessions)
+                self.log_debug('Job discovery exhausted: no more available jobs in this iterator')
                 return
-            except ColonyLockActive:
+            except ColonyLockActive as error:
                 # The pass has unwound its reservation cleanup before waiting.
+                self.log_debug(
+                    f'Job discovery blocked by a colony reservation ({error}); '
+                    f'waiting {retry_interval:g} seconds without holding reservations')
                 self.log_info(
                     f'Colony reservation active; retrying work discovery in '
                     f'{retry_interval:g} seconds.', delay=60)
                 if not self.rig.jobreservation.wait_for_retry(retry_interval):
+                    self.log_debug('Job discovery stopped: coordination shut down during retry wait')
                     return
+                self.log_debug('Retry wait finished; checking job availability again')
 
     def _request_newjob_pass(self, yielded_colonyjobs, attempted_arbitraryjobs,
                              visited_sessions):
         """Discover one pass; signal colony contention to the outer retry loop."""
         if not self._colonyjobs and not self._sessionjobs and not self._arbitraryjobs:
+            self.log_debug('No jobs configured; ending discovery')
             return
         reservations = self.rig.jobreservation
 
@@ -132,62 +146,94 @@ class AutomationSegment(Segment):
             colony_tracker = self.rig.colonyjobtracker
             colony_jobs = [(job.slug or job.__name__, job.version, job.interval_seconds)
                            for job in self._colonyjobs]
+            self.log_debug(f'Checking completion and recurrence for {len(colony_jobs)} colony jobs')
             pending = colony_tracker.pending_jobs(colony_jobs)
+            self.log_debug(f'Found {len(pending)} pending colony jobs')
             for job_class, identity in zip(self._colonyjobs, colony_jobs):
-                if job_class in yielded_colonyjobs or identity not in pending:
+                if job_class in yielded_colonyjobs:
+                    self.log_debug(f'Skipping colony job {identity[0]}: already yielded in this iterator')
                     continue
+                if identity not in pending:
+                    self.log_debug(f'Skipping colony job {identity[0]}: completion is still current')
+                    continue
+                self.log_debug(f'Attempting colony reservation for job {identity[0]}')
                 try:
                     lease = reservations.acquire_colony(identity[0])
-                except FileExistsError:
+                except FileExistsError as error:
+                    self.log_debug(f'Colony reservation unavailable for job {identity[0]}: {error}')
                     continue
                 self._joblease = lease
                 colony = None
                 try:
+                    self.log_debug(f'Acquired colony reservation for job {identity[0]}')
                     # Another worker may have completed this job since discovery.
                     if not colony_tracker.pending_jobs([identity]):
+                        self.log_debug(f'Skipping colony job {identity[0]}: completed since discovery')
                         continue
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")
+                    self.log_debug(f'Loading colony context for job {identity[0]}')
                     colony = self._load_colony()
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")
                     yielded_colonyjobs.add(job_class)
+                    self.log_debug(f'Preparing colony job {identity[0]} for execution')
                     yield job_class(parent=self, colony=colony)
                 finally:
                     colony = None
                     self._joblease = None
                     reservations.release_file(lease)
+                    self.log_debug(f'Released colony reservation for job {identity[0]}')
 
         for job_class in self._arbitraryjobs:
+            jobid = job_class.slug or job_class.__name__
             if job_class in attempted_arbitraryjobs:
+                self.log_debug(f'Skipping arbitrary job {jobid}: already attempted in this iterator')
                 continue
             attempted_arbitraryjobs.add(job_class)
+            self.log_debug(f'Attempting arbitrary reservation for job {jobid}')
             try:
-                lease = reservations.acquire_arbitrary(job_class.slug or job_class.__name__)
-            except FileExistsError:
+                lease = reservations.acquire_arbitrary(jobid)
+            except FileExistsError as error:
+                self.log_debug(f'Arbitrary reservation unavailable for job {jobid}: {error}')
                 continue
             self._joblease = lease
             try:
+                self.log_debug(f'Acquired arbitrary reservation for job {jobid}')
                 if lease.lost:
                     raise RuntimeError("Automation job reservation was lost")
+                self.log_debug(f'Preparing arbitrary job {jobid} for execution')
                 yield job_class(parent=self)
             finally:
                 self._joblease = None
                 reservations.release_file(lease)
+                self.log_debug(f'Released arbitrary reservation for job {jobid}')
 
+        self.log_debug('Checking for colony reservations before session discovery')
         reservations.raise_if_colony_locked()
         if not self._sessionjobs:
+            self.log_debug('No session jobs configured; discovery pass finished')
             return
         tracker = self.rig.sessionjobtracker
         jobs = [(job.slug or job.__name__, job.version) for job in self._sessionjobs]
-        for mouse_id, session_id, metadata in tracker.candidate_session_metadata(jobs):
+        self.log_debug(f'Scanning session history for {len(jobs)} session jobs needing work')
+        candidates = tracker.candidate_session_metadata(jobs)
+        self.log_debug(f'Found {len(candidates)} candidate sessions with pending jobs')
+        for mouse_id, session_id, metadata in candidates:
             if (mouse_id, session_id) in visited_sessions:
+                self.log_debug(f'Skipping session {mouse_id}/{session_id}: already handled in this iterator')
                 continue
             pending = tracker.pending_jobs(jobs, session_id)
+            self.log_debug(
+                f'Checking applicability for {mouse_id}/{session_id}: '
+                f'{len(pending)} pending session jobs')
             applicable_jobs = []
             for job_class, identity in zip(self._sessionjobs, jobs):
                 if identity not in pending:
+                    self.log_debug(
+                        f'Skipping job {identity[0]} for {mouse_id}/{session_id}: already completed')
                     continue
+                self.log_debug(f'Validating metadata for job {identity[0]} on {mouse_id}/{session_id}')
                 try:
                     valid = job_class.is_valid_session(deepcopy(metadata))
                     if not isinstance(valid, bool):
@@ -199,33 +245,43 @@ class AutomationSegment(Segment):
                         f'{traceback.format_exc()}')
                     continue
                 if valid:
+                    self.log_debug(f'Job {identity[0]} accepts session {mouse_id}/{session_id}')
                     applicable_jobs.append((job_class, identity))
                 else:
                     self.log_debug(
                         f'Skipping job {identity[0]} for {mouse_id}/{session_id}: '
                         f'session metadata rejected')
             if not applicable_jobs:
+                self.log_debug(f'No applicable pending jobs for session {mouse_id}/{session_id}')
                 visited_sessions.add((mouse_id, session_id))
                 continue
+            self.log_debug(f'Attempting session reservation for {mouse_id}/{session_id}')
             try:
                 lease = reservations.acquire_session(session_id)
             except ColonyLockActive:
+                self.log_debug(f'Colony reservation blocked session acquisition for {mouse_id}/{session_id}')
                 raise
-            except FileExistsError:
+            except FileExistsError as error:
+                self.log_debug(f'Session reservation unavailable for {mouse_id}/{session_id}: {error}')
                 continue
             visited_sessions.add((mouse_id, session_id))
             self._joblease = lease
             self._mouseid, self._sessionid = mouse_id, session_id
             source_session = None
             try:
+                self.log_debug(f'Acquired session reservation for {mouse_id}/{session_id}')
                 # Recheck after locking: another worker may have finished
                 # these jobs since candidate discovery.
                 pending = tracker.pending_jobs(
                     [identity for _, identity in applicable_jobs], session_id)
                 if not pending:
+                    self.log_debug(f'Session {mouse_id}/{session_id} was completed since discovery')
                     continue
+                self.log_debug(
+                    f'{len(pending)} jobs still pending after reserving {mouse_id}/{session_id}')
                 if lease.lost:
                     raise RuntimeError("Automation job reservation was lost")
+                self.log_debug(f'Loading source session {mouse_id}/{session_id}')
                 try:
                     source_session = tracker.colony.load_session(session_id, mouse_id)
                 except (OSError, ValueError) as error:
@@ -248,6 +304,7 @@ class AutomationSegment(Segment):
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")
                     if identity in pending:
+                        self.log_debug(f'Preparing session job {identity[0]} for {mouse_id}/{session_id}')
                         yield job_class(
                             parent=self,
                             source_session=source_session,
@@ -259,6 +316,8 @@ class AutomationSegment(Segment):
                 self._joblease = None
                 self._mouseid = self._sessionid = None
                 reservations.release_file(lease)
+                self.log_debug(f'Released session reservation for {mouse_id}/{session_id}')
+        self.log_debug('Session candidate scan finished')
 
     def _load_colony(self):
         """Create an analysis handle without sharing the tracker's query state."""
