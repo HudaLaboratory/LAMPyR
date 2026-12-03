@@ -4,6 +4,7 @@ Created on Thu Oct 1 17:31:16 2026
 
 @author: mm4114
 """
+from contextlib import closing
 from dataclasses import dataclass, field
 from lampyr.segments.abstract import Segment
 from lampyr.rigs.services import ColonyLockActive
@@ -36,23 +37,35 @@ class AutomationSegment(Segment):
         self.classify_jobs()
         self.log_notice(f'Jobs are {self._colonyjobs}')
         self.log_info(f'Session jobs are {self._sessionjobs}')
+        self.log_info(f'Arbitrary jobs are {self._arbitraryjobs}')
+
+        with closing(self.request_newjob()) as jobs:
+            for job_class in jobs:
+                job = job_class(parent=self)
+                try:
+                    self.log_notice(f'Running job {job.name}')
+                    job.run()
+                finally:
+                    del job
 
     def request_newjob(self):
         """Yield available job classes, holding their reservation while paused.
 
-        Colony jobs are attempted once per pass. After trying them, raise
-        ColonyLockActive if a colony reservation remains active, even when
-        there are no session candidates. It also propagates if a colony lock
-        appears during session acquisition. Retry with a new iterator later.
+        Colony jobs are attempted first, then arbitrary jobs, then session jobs.
+        Before session discovery, raise ColonyLockActive if a colony reservation
+        remains active, even when there are no session candidates. It also
+        propagates if a colony lock appears during session acquisition. Retry
+        with a new iterator later.
         Colony jobs are filtered by version and daily UTC/interval completion;
         completion is rechecked after acquiring each reservation. Arbitrary jobs
-        are not implemented yet. Session jobs are filtered by recorded version
-        and share one lease for the whole session.
+        are attempted once per pass with independent reservations by slug/class
+        name and no completion tracking. Session jobs are filtered by recorded
+        version and share one lease for the whole session.
         Close the iterator explicitly if stopping early to release its lease.
         Execution, completion marking, and query handoff belong to the caller.
         """
         self.classify_jobs()
-        if not self._colonyjobs and not self._sessionjobs:
+        if not self._colonyjobs and not self._sessionjobs and not self._arbitraryjobs:
             return
         reservations = self.rig.jobreservation
 
@@ -79,6 +92,20 @@ class AutomationSegment(Segment):
                 finally:
                     self._joblease = None
                     reservations.release_file(lease)
+
+        for job in self._arbitraryjobs:
+            try:
+                lease = reservations.acquire_arbitrary(job.slug or job.__name__)
+            except FileExistsError:
+                continue
+            self._joblease = lease
+            try:
+                if lease.lost:
+                    raise RuntimeError("Automation job reservation was lost")
+                yield job
+            finally:
+                self._joblease = None
+                reservations.release_file(lease)
 
         reservations.raise_if_colony_locked()
         if not self._sessionjobs:
@@ -149,9 +176,9 @@ class SessionJob(Job):
 
 @dataclass
 class ArbitraryJob(Job):
-    """
-    Base class for session-wide jobs
-    
-    NOT YET IMPLEMENTED
+    """Once-per-pass job with an independent reservation by slug/class name.
+
+    There is no durable completion tracking or exclusion against colony/session
+    jobs. Do not use this scope for work requiring those data-access guarantees.
     """
     pass

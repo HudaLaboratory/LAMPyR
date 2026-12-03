@@ -36,8 +36,12 @@ not a current validation result.
   - Missing, malformed, or stale completion markers leave the job pending.
   - `AutomationRig` exposes this component as `rig.colonyjobtracker`.
 - `AutomationSegment.request_newjob()` filters completed colony jobs and rechecks
-  completion after acquiring their reservation. It still does not execute jobs
-  or mark them completed.
+  completion after acquiring their reservation. It yields colony, arbitrary, then
+  session job classes while holding the appropriate reservation.
+- `AutomationSegment.execute()` instantiates each yielded job with `parent=self`,
+  calls its `run()`, and deletes the local instance before advancing. It closes
+  the iterator on failure/abort so reservations are released. Completion markers
+  are not yet written automatically.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -68,10 +72,13 @@ not a current validation result.
 
 ## Remaining
 
-1. **Define and implement job execution in `AutomationSegment.execute()`**
-   - It currently classifies jobs but does not instantiate or execute them.
+1. **Finish job data handoff and completion marking**
+   - The execution loop runs jobs as child segments, inheriting the automation
+     run's mouse/session context. It does not yet load target analysis data;
+     session target IDs remain available on the parent as `_mouseid`/`_sessionid`.
    - Define how jobs receive session/colony data and return or persist analysis
-     results; call `mark_completed` only after successful execution.
+     results; call `mark_completed` only after successful execution and result
+     persistence.
 
 2. **Finish job-scope semantics**
    - Session jobs have versioned completion markers and reservation filtering.
@@ -79,8 +86,9 @@ not a current validation result.
      completion marking into successful execution, and decide the wait/retry
      behavior while colony reservations block work. `ColonyLockActive` currently
      propagates to the caller; the iterator does not wait automatically.
-   - Arbitrary jobs are classified but not executed; implement them or explicitly
-     defer/remove the scope.
+   - Arbitrary jobs run once per iterator pass under independent reservations
+     keyed by slug/class name, with no completion tracking. They do not exclude
+     colony/session work and must not rely on those data-access guarantees.
 
 3. **Exercise the scheduled automation path end to end**
    - Verify the TUI selects the correct rig type and data context for analysis
