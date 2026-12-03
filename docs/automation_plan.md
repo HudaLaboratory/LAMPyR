@@ -102,20 +102,27 @@ not a current validation result.
 - Final destinations, relative to `lampyr.mice_directory`:
   - Colony: `AUTOMATION/lampyr_automatedanalysis/<jobid>/`
   - Session: `<mouseid>/lampyr_automatedanalysis/<source_session_id>/<jobid>/`
-- On success, outputs are copied to a unique hidden staging directory alongside
-  the target. `_lampyr_manifest.json` records job identity/version, source IDs,
-  UTC completion time, automation session ID, and the produced file list. This
-  filename is reserved. The staged output directory is then renamed into place
-  on the destination volume, avoiding partially copied final results.
+- On success, outputs are copied directly from local temporary storage into
+  the final target directory, created normally to inherit share permissions.
+  No NAS temporary/staging directory or final rename is used. After copying,
+  `_lampyr_manifest.json` records job identity/version, source IDs, UTC completion
+  time, automation session ID, and the produced file list. This filename is
+  reserved. Copying is not atomic: partial files can be visible at the final path.
+  Only the tracker's completion marker indicates success, not directory/manifest
+  presence.
 - The active lease is checked before cleanup and before/after the publication
   copy. Completion marking remains in `AutomationSegment.execute()` and happens
   only after publication and local temporary cleanup succeed. Publication errors
   follow the ordinary job-error policy: log, skip completion, and continue.
 - `job.result_dir` is the final target as a JSON-safe string recorded in the run
   session; it is an intended location, not proof of successful publication.
-- Normal failures/aborts clean local and destination staging directories. Hard
-  process termination or an unavailable filesystem can leave staging remnants;
-  these are never treated as published results. Deleting old results first means
+- Normal publication failures/aborts attempt to remove the newly created partial
+  target without masking the original error; cleanup failures are logged. If the
+  lease is lost, partials are left alone rather than risking another worker's
+  outputs. Local temporary storage is cleaned on exit. Crashes or inaccessible
+  filesystems can leave partial final directories; the next eligible rerun
+  removes its previous output directory before executing. Old staging remnants
+  from earlier code are not swept automatically. Deleting old results first means
   a failed rerun does not retain the previous successful result directory.
 - Arbitrary jobs keep the normal segment lifecycle without automatic output
   directories/publication. Their output location remains undefined.
