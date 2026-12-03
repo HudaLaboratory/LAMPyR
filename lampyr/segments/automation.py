@@ -347,7 +347,7 @@ class Job(Segment):
     """Base class for jobs, with managed outputs for colony/session scopes.
 
     Write files into output_dir during execute(). run() removes previous results,
-    runs locally, then publishes through destination-side staging before returning.
+    runs locally, then copies directly to the final directory before returning.
     Automation marks completion afterward; its recording session is saved later.
     Arbitrary jobs retain the normal Segment lifecycle without managed outputs.
     """
@@ -435,16 +435,20 @@ class Job(Segment):
             raise RuntimeError('A valid automation reservation is required for job outputs')
 
     def _publish_outputs(self, target):
-        """Copy locally generated outputs, then rename on the destination volume."""
+        """Copy local outputs directly; completion markers, not presence, mean success."""
         self._require_output_lease()
         manifest_name = '_lampyr_manifest.json'
         if (self.output_dir / manifest_name).exists():
             raise ValueError(f'{manifest_name} is reserved for output publication metadata')
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-                prefix=f'.{target.name}-publish-', dir=target.parent) as temporary:
-            staged = Path(temporary) / 'outputs'
-            shutil.copytree(self.output_dir, staged)
+        self._require_output_lease()
+        # Create normally to inherit share permissions. Never clean up a target
+        # that already existed unexpectedly instead of being created by us.
+        target.mkdir()
+        try:
+            self.log_debug(f'Copying local job outputs directly to {target}')
+            shutil.copytree(self.output_dir, target, dirs_exist_ok=True)
+            self._require_output_lease()
             manifest = {
                 'jobid': type(self).slug or type(self).__name__,
                 'version': type(self).version,
@@ -453,13 +457,29 @@ class Job(Segment):
                 'source_mouse_id': getattr(self, 'source_mouse_id', None),
                 'source_session_id': getattr(self, 'source_session_id', None),
                 'completed_at': datetime.now(timezone.utc).isoformat(),
-                'files': sorted(path.relative_to(staged).as_posix()
-                                for path in staged.rglob('*') if path.is_file()),
+                'files': sorted(path.relative_to(target).as_posix()
+                                for path in target.rglob('*') if path.is_file()),
             }
-            (staged / manifest_name).write_text(
+            (target / manifest_name).write_text(
                 json.dumps(manifest, indent=2), encoding='utf-8')
             self._require_output_lease()
-            staged.rename(target)
+        except BaseException:
+            # Cleanup must not hide the publication error or abort. On lease
+            # loss, leave partials rather than deleting a newer worker's files.
+            lease = getattr(self.parent, '_joblease', None)
+            if lease is not None and not lease.lost:
+                try:
+                    shutil.rmtree(target)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    self.log_warning(
+                        f'Could not remove partial job outputs at {target}: {cleanup_error}. '
+                        f'They will be removed on the next eligible rerun.')
+            else:
+                self.log_warning(
+                    f'Leaving partial job outputs at {target}: reservation is no longer valid')
+            raise
     
 @dataclass
 class ColonyJob(Job):
