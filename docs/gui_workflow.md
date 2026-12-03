@@ -116,6 +116,10 @@ The selector's `None` button clears the configured task. It appears only in sche
 
 Both ordinary ranges such as `09:00`–`10:00` and overnight ranges such as `22:00`–`02:00` are supported. An overnight window is associated with the date on which it starts.
 
+Automation subclasses and their jobs must be imported before `Lampyr` builds its behavior registry, normally through the configured plugin folder. The top-level `run_automation.py` example is not automatically imported by `lampyr go`.
+
+The schedule launches at most one automation pass per logical daily window. Job completion/version and daily/interval rules determine which jobs are eligible within that pass; a job's recurrence interval does not independently relaunch the TUI run. The window end currently limits launch eligibility only—it does not stop an ongoing analysis or reservation retry wait.
+
 ## Run screen
 
 The run screen is a black log-output screen with one large action button.
@@ -128,17 +132,14 @@ ABORT
 
 The run thread performs the following steps:
 
-1. Load the mouse.
-2. Check rig configuration.
-3. Check calibration age.
-4. Connect to the rig.
-5. Start the selected behavior/paradigm.
+1. Select the run's rig manager: the configured manager for manual runs, or a temporary hardware-free manager for scheduled automation.
+2. Load the mouse.
+3. Check the selected rig class's configuration and calibration requirements.
+4. Connect to that rig.
+5. Start the selected behavior/paradigm or automation segment.
 6. Stream log output to the screen.
 
-The rig checks mirror the CLI run checks:
-
-- `rig.configured` must be truthy.
-- `rig.calibrated` must be newer than five days.
+The rig checks use `rig_cls.is_configured(config)` and `rig_cls.is_calibrated(config)`, mirroring the CLI's class-specific readiness checks. For `BanditRig`, calibration includes the five-day freshness requirement. `AutomationRig` has no physical configuration/calibration requirements.
 
 If either check fails, the run screen reports the error and does not start a session.
 
@@ -157,7 +158,11 @@ Returning cancels the post-session animal-left timer. Returning from a manual ru
 
 A due automated segment opens a scheduled run screen that reuses the normal session log and `ABORT` control. It creates the `AUTOMATION` mouse if necessary and explicitly loads it before every scheduled run, ensuring a previously loaded real mouse cannot receive the automated session.
 
-Scheduled runs do not start the post-session animal-left timer. They automatically return to the main menu after success, abort, or error, and invoke the heartbeat after returning.
+Before loading that sentinel mouse, the screen installs a temporary `RigManager` selecting `AutomationRig`. It refuses to start if another rig is already connected, and clears the previous session reference so an early startup failure cannot save a prior behavioral session in the automation context. The saved `rig.rig_type`, physical rig configuration, and original manager are not modified.
+
+On completion or abort, the screen closes/saves the automation run and restores the original rig manager before returning to the main screen or invoking its heartbeat. Cleanup/save failures are surfaced as GUI error notifications. Startup errors also produce an error notification. The inherited manual-run completion handler is suppressed, avoiding a second close and the animal-left timer.
+
+Scheduled runs automatically return to the main menu after success, abort, or error. Existing heartbeat calibration priority is unchanged: physical-rig calibration can still delay the scheduled launch. Once launched, the run's own readiness checks and connection use only `AutomationRig`.
 
 ### Post-session animal-left alert
 

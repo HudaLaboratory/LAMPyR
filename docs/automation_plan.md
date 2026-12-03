@@ -130,9 +130,10 @@ not a current validation result.
   `output_dir` and return the same dict (return values alone are not persisted).
   Both colony examples write a small job-identifying object. The session example
   accepts finite, non-negative history durations <= 2 minutes and writes only
-  `{"session_name": "<source_session_id>"}`. Missing/invalid duration metadata
-  follows the logged validation-error policy. Example versions are now 2 so old
-  version-1 completion markers do not suppress the changed examples.
+  `{"session_name": "<source_session_id>"}`. Missing, blank, nonnumeric, nonfinite,
+  or negative durations return False as ordinary rejections without tracebacks
+  or markers. Example versions remain 2; this validation adjustment does not
+  invalidate already successful runs.
 
 ### Colony analysis interface
 - `lampyr.analysis.colony` now contains the query-based implementation formerly
@@ -150,6 +151,21 @@ not a current validation result.
   `keep="none"` and `skip_bad_sessions=False`. Missing files can still return
   None under the promoted loader's existing behavior, so automation handles both
   None and expected loading exceptions. Unexpected loading exceptions propagate.
+
+### Scheduled TUI runs
+- `ScheduledRunScreen` prepares a temporary `RigManager` selecting `AutomationRig`
+  before loading the `AUTOMATION` sentinel mouse. It does not persist a rig
+  selection or connect the configured physical rig, and refuses to replace an
+  already connected manager. Manual-run rig preparation remains unchanged.
+- Early startup failures cannot save an old behavioral session: the previous
+  session reference is cleared before installing the automation manager.
+- Completion/abort closes and saves automation, then restores the original
+  manager before returning to MainScreen and running its heartbeat. Cleanup/save
+  errors are reported; the inherited manual completion handler/timer is suppressed.
+- Existing heartbeat calibration priority is preserved. Only imported concrete
+  automation subclasses are selectable. A schedule launches at most one pass per
+  daily window; job recurrence controls eligibility, not additional launches.
+  Deadline enforcement remains on hold, so a run/retry can outlast the window.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -192,16 +208,18 @@ not a current validation result.
    - Colony jobs have versioned, daily UTC/interval completion tracking and
      automatic completion marking after successful execution. Colony contention
      now waits/retries inside the iterator; manually verify competing workers,
-     lock release/expiry, and shutdown/abort while waiting. Add overall deadline
-     enforcement, including during retry waits.
+     lock release/expiry, and shutdown/abort while waiting. Overall deadline
+     enforcement, including during retry waits, is on hold.
    - Arbitrary jobs run once per iterator pass under independent reservations
      keyed by slug/class name, with no completion tracking. They do not exclude
      colony/session work and must not rely on those data-access guarantees.
 
-3. **Exercise the scheduled automation path end to end**
-   - Verify the TUI selects the correct rig type and data context for analysis
-     jobs, and that failures/aborts do not leave stale reservations or completion
-     markers.
+3. **Manually verify the scheduled automation path end to end**
+   - Runtime AutomationRig selection and manager restoration are implemented;
+     verify scheduled launch, sentinel/source data context, return to physical
+     manual runs/calibration, and cleanup/save failures in the actual TUI.
+   - Verify failures/aborts do not leave stale reservations or false completion
+     markers. No AI-written tests are added.
 
 ---
 

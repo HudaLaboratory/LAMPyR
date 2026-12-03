@@ -23,6 +23,8 @@ from textual.widgets import Button, Footer, Label, RichLog
 
 from lampyr import Lampyr
 from lampyr import actions
+from lampyr.managers.hardware import RigManager
+from lampyr.rigs.automationrig import AutomationRig
 from lampyr.segments.behavior import Task
 from lampyr.segments.automation import AutomationSegment
 
@@ -689,6 +691,10 @@ class RunScreen(Screen):
         """Load the mouse that will receive this session."""
         self.app.lampyr.mousemanager.load(self._mouseid)
 
+    def _prepare_rig(self) -> None:
+        """Use the configured rig by default; scheduled runs override this hook."""
+        pass
+
     def _run(self) -> None:
         import traceback as _tb
 
@@ -698,6 +704,7 @@ class RunScreen(Screen):
 
         error = False
         try:
+            self._prepare_rig()
             out(f"Loading mouse {self._mouseid}...")
             self._load_mouse()
 
@@ -786,7 +793,7 @@ class RunScreen(Screen):
 
 
 class ScheduledRunScreen(RunScreen):
-    """Run the configured automated task against the dedicated sentinel mouse."""
+    """Run automation with a temporary hardware-free manager and sentinel mouse."""
 
     AUTOMATION = "AUTOMATION"
 
@@ -796,6 +803,25 @@ class ScheduledRunScreen(RunScreen):
             task_class_name,
             session_params=session_params,
         )
+        self._previous_rigmanager: RigManager | None = None
+        self._automation_rigmanager: RigManager | None = None
+
+    def _prepare_rig(self) -> None:
+        """Install an AutomationRig manager without persisting a rig selection."""
+        lampyr = self.app.lampyr
+        previous = lampyr.rigmanager
+        if previous.connected:
+            raise RuntimeError('Cannot start automation while another rig is connected')
+        manager = RigManager(lampyr)
+        manager.rig_cls = AutomationRig
+        self._previous_rigmanager = previous
+        self._automation_rigmanager = manager
+        # A startup failure must not save a previous behavioral session against
+        # the AUTOMATION context. Previous runs have already been closed/saved.
+        lampyr.session = None
+        lampyr.rigmanager = manager
+        self.post_message(RunScreen.LogOutput(
+            'Using hardware-free AutomationRig; saved rig selection is unchanged.'))
 
     def _load_mouse(self) -> None:
         """Create the AUTOMATION mouse if necessary, then make it active."""
@@ -808,11 +834,26 @@ class ScheduledRunScreen(RunScreen):
 
     @on(RunScreen.RunDone)
     def on_done(self, event: RunScreen.RunDone) -> None:
-        """Close and return to MainScreen without the manual-run alert timer."""
+        """Save/close automation, restore the configured manager, and return."""
+        # Do not also invoke RunScreen.on_done: no manual-run timer or second save.
+        event.prevent_default()
+        lampyr = self.app.lampyr
         try:
-            self.app.lampyr.close()
-        except Exception:
-            pass
+            if (self._automation_rigmanager is not None
+                    and lampyr.rigmanager is self._automation_rigmanager):
+                lampyr.close()
+        except Exception as error:
+            self.app.notify(
+                f'Automation cleanup/save failed: {error}', severity='error', timeout=20)
+        finally:
+            if self._previous_rigmanager is not None:
+                lampyr.rigmanager = self._previous_rigmanager
+            self._previous_rigmanager = None
+            self._automation_rigmanager = None
+            # Aborts before Lampyr.run() starts must not taint the next manual run.
+            lampyr._user_aborted = False
+        if event.error:
+            self.app.notify('Scheduled automation ended with an error.', severity='error', timeout=10)
         self.app._return_to_main()
 
 
@@ -951,7 +992,16 @@ class LampyrApp(App):
         self._heartbeat()
 
     def start_scheduled_run(self) -> bool:
-        """Start the configured concrete ``Task`` via the scheduled-run seam."""
+        """Launch imported automation from the idle main screen, without hardware."""
+        if not isinstance(self.screen, MainScreen) or any(
+                isinstance(screen, (RunScreen, CalibrationScreen, CalibrationConfirmScreen))
+                for screen in self.screen_stack):
+            return False
+        if self.lampyr.rigmanager.connected:
+            self.notify(
+                'Cannot start scheduled automation while a rig is connected.',
+                severity='error', timeout=10)
+            return False
         task_class_name = self.lampyr.config.get("lampyr.automated_task.task")
         task_class = None
         if isinstance(task_class_name, str):

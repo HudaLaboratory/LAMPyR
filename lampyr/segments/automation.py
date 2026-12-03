@@ -466,19 +466,19 @@ class Job(Segment):
         except BaseException:
             # Cleanup must not hide the publication error or abort. On lease
             # loss, leave partials rather than deleting a newer worker's files.
-            lease = getattr(self.parent, '_joblease', None)
-            if lease is not None and not lease.lost:
+            try:
+                self._require_output_lease()
+                shutil.rmtree(target)
+            except FileNotFoundError:
+                pass
+            except Exception as cleanup_error:
                 try:
-                    shutil.rmtree(target)
-                except FileNotFoundError:
-                    pass
-                except OSError as cleanup_error:
                     self.log_warning(
                         f'Could not remove partial job outputs at {target}: {cleanup_error}. '
                         f'They will be removed on the next eligible rerun.')
-            else:
-                self.log_warning(
-                    f'Leaving partial job outputs at {target}: reservation is no longer valid')
+                except Exception:
+                    # A failing log sink must not replace the original error either.
+                    pass
             raise
     
 @dataclass
