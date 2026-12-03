@@ -6,6 +6,8 @@ Created on Thu Oct 1 17:31:16 2026
 """
 from contextlib import closing
 from dataclasses import dataclass, field
+import math
+import traceback
 from lampyr.primatives import Session
 from lampyr.segments.abstract import Segment
 from lampyr.rigs.services import ColonyLockActive
@@ -46,7 +48,13 @@ class AutomationSegment(Segment):
                     if self._joblease.lost:
                         raise RuntimeError("Automation job reservation was lost")
                     self.log_notice(f'Running job {job.name}')
-                    job.run()
+                    try:
+                        job.run()
+                    except Exception:
+                        self.log_error(
+                            f'Job {job.name} failed; skipping completion and '
+                            f'continuing to the next job.\n{traceback.format_exc()}')
+                        continue
                     if self._joblease.lost:
                         raise RuntimeError("Automation job reservation was lost")
                     # Match the class-level identity used during discovery.
@@ -60,14 +68,18 @@ class AutomationSegment(Segment):
                 finally:
                     del job
 
-    def request_newjob(self):
-        """Yield initialized jobs with analysis input and an active reservation.
+    def request_newjob(self, retry_interval=30.0):
+        """Yield initialized jobs, waiting and retrying when colony work blocks us.
 
         Colony jobs are attempted first, then arbitrary jobs, then session jobs.
-        Before session discovery, raise ColonyLockActive if a colony reservation
-        remains active, even when there are no session candidates. It also
-        propagates if a colony lock appears during session acquisition. Retry
-        with a new iterator later.
+        An active colony reservation, including one appearing during session
+        acquisition, pauses discovery for retry_interval seconds (default 30).
+        Retries recheck availability/completion without repeating yielded colony
+        jobs, arbitrary-job attempts, or already claimed sessions in this iterator.
+        Waiting holds no reservation or coordination gate, responds to aborts,
+        and ends iteration if coordination shuts down. Ordinary exhaustion still
+        ends iteration; this is not continuous polling for new work. No overall
+        run deadline or scheduled-window end is enforced here yet.
         Colony jobs are filtered by version and daily UTC/interval completion;
         completion is rechecked after acquiring each reservation. Arbitrary jobs
         are attempted once per pass with independent reservations by slug/class
@@ -81,7 +93,29 @@ class AutomationSegment(Segment):
         Close the iterator explicitly if stopping early to release its lease and
         input references. Execution and completion marking belong to the caller.
         """
+        if (type(retry_interval) not in (int, float)
+                or not math.isfinite(retry_interval) or retry_interval <= 0):
+            raise ValueError("retry_interval must be a finite positive number")
         self.classify_jobs()
+        yielded_colonyjobs = set()
+        attempted_arbitraryjobs = set()
+        visited_sessions = set()
+        while True:
+            try:
+                yield from self._request_newjob_pass(
+                    yielded_colonyjobs, attempted_arbitraryjobs, visited_sessions)
+                return
+            except ColonyLockActive:
+                # The pass has unwound its reservation cleanup before waiting.
+                self.log_info(
+                    f'Colony reservation active; retrying work discovery in '
+                    f'{retry_interval:g} seconds.', delay=60)
+                if not self.rig.jobreservation.wait_for_retry(retry_interval):
+                    return
+
+    def _request_newjob_pass(self, yielded_colonyjobs, attempted_arbitraryjobs,
+                             visited_sessions):
+        """Discover one pass; signal colony contention to the outer retry loop."""
         if not self._colonyjobs and not self._sessionjobs and not self._arbitraryjobs:
             return
         reservations = self.rig.jobreservation
@@ -92,7 +126,7 @@ class AutomationSegment(Segment):
                            for job in self._colonyjobs]
             pending = colony_tracker.pending_jobs(colony_jobs)
             for job_class, identity in zip(self._colonyjobs, colony_jobs):
-                if identity not in pending:
+                if job_class in yielded_colonyjobs or identity not in pending:
                     continue
                 try:
                     lease = reservations.acquire_colony(identity[0])
@@ -109,6 +143,7 @@ class AutomationSegment(Segment):
                     colony = self._load_colony()
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")
+                    yielded_colonyjobs.add(job_class)
                     yield job_class(parent=self, colony=colony)
                 finally:
                     colony = None
@@ -116,6 +151,9 @@ class AutomationSegment(Segment):
                     reservations.release_file(lease)
 
         for job_class in self._arbitraryjobs:
+            if job_class in attempted_arbitraryjobs:
+                continue
+            attempted_arbitraryjobs.add(job_class)
             try:
                 lease = reservations.acquire_arbitrary(job_class.slug or job_class.__name__)
             except FileExistsError:
@@ -135,12 +173,15 @@ class AutomationSegment(Segment):
         tracker = self.rig.sessionjobtracker
         jobs = [(job.slug or job.__name__, job.version) for job in self._sessionjobs]
         for mouse_id, session_id in tracker.candidate_sessions(jobs):
+            if (mouse_id, session_id) in visited_sessions:
+                continue
             try:
                 lease = reservations.acquire_session(session_id)
             except ColonyLockActive:
                 raise
             except FileExistsError:
                 continue
+            visited_sessions.add((mouse_id, session_id))
             self._joblease = lease
             self._mouseid, self._sessionid = mouse_id, session_id
             source_session = None

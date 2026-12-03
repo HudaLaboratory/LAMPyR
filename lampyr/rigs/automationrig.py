@@ -25,6 +25,9 @@ class JobReservation(Component):
     def raise_if_colony_locked(self):
         return self.coordination.raise_if_colony_locked()
 
+    def wait_for_retry(self, delay):
+        return self.coordination.wait_for_retry(delay)
+
     def acquire_arbitrary(self, resource_id):
         return self.coordination.lock("arbitrary", resource_id)
 

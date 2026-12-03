@@ -46,18 +46,29 @@ not a current validation result.
     fields `source_mouse_id` and `source_session_id`.
   - Source-session file access/decoding failures (`OSError`/`ValueError`) log the
     target IDs and error, release the reservation, and skip to the next session
-    without marking completion. Unexpected errors, aborts, and job execution
-    failures still propagate.
+    without marking completion. Unexpected discovery/loading errors and aborts
+    still propagate.
   - `job.session` remains the automation recording session. Analysis objects are
     excluded from dumps; the iterator releases input references and reservations
     on completion, close, or initialization/execution failure.
+  - `request_newjob(retry_interval=30.0)` catches `ColonyLockActive` internally,
+    waits without holding reservations or the coordination gate, and retries
+    discovery/completion checks. It remembers yielded colony jobs, arbitrary-job
+    attempts, and already claimed sessions so retries do not repeat them.
+    The wait exits on coordination shutdown and uses short event waits for
+    responsive aborts. Normal exhaustion still ends iteration; idle polling for
+    new work is not enabled. No overall run deadline or scheduled-window end is
+    enforced during discovery/waiting yet.
 - `AutomationSegment.execute()` calls each yielded instance's `run()`, rechecks
   the lease, and marks successful colony/session jobs complete before deleting
   the local instance and advancing. Arbitrary jobs have no completion marker.
-  Exceptions, aborts, and detected lease loss skip completion marking; the
-  iterator is closed so reservations are released. Jobs must persist required
-  analysis outputs before `run()` returns successfully; the automation recording
-  session is saved separately during shutdown.
+  Ordinary exceptions from `job.run()` log the job name and full traceback,
+  skip completion marking, and continue to the next job. The failed local
+  instance is deleted and the iterator retains ownership of lease cleanup.
+  Aborts, lease-check failures, and completion-marker errors still stop the pass
+  and close the iterator. Jobs must persist required analysis outputs before
+  `run()` returns successfully; the automation recording session is saved
+  separately during shutdown.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -98,9 +109,10 @@ not a current validation result.
 2. **Finish job-scope semantics**
    - Session jobs have versioned completion markers and reservation filtering.
    - Colony jobs have versioned, daily UTC/interval completion tracking and
-     automatic completion marking after successful execution. Decide the
-     wait/retry behavior while colony reservations block work. `ColonyLockActive` currently
-     propagates to the caller; the iterator does not wait automatically.
+     automatic completion marking after successful execution. Colony contention
+     now waits/retries inside the iterator; manually verify competing workers,
+     lock release/expiry, and shutdown/abort while waiting. Add overall deadline
+     enforcement, including during retry waits.
    - Arbitrary jobs run once per iterator pass under independent reservations
      keyed by slug/class name, with no completion tracking. They do not exclude
      colony/session work and must not rely on those data-access guarantees.

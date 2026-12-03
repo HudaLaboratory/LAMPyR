@@ -87,6 +87,23 @@ class AutomationCoordinationService(AbstractService):
             self._stopped = False
             self._stop_event.clear()
 
+    def wait_for_retry(self, delay):
+        """Wait without holding locks; return False if coordination is stopped.
+
+        Short event waits also allow a worker's injected KeyboardInterrupt to be
+        delivered promptly instead of waiting for the entire retry delay.
+        """
+        if (type(delay) not in (int, float)
+                or not math.isfinite(delay) or delay <= 0):
+            raise ValueError("Retry delay must be a finite positive number")
+        deadline = time.monotonic() + delay
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return not self._stop_event.is_set()
+            if self._stop_event.wait(min(remaining, 0.1)):
+                return False
+
     def _renew_loop(self):
         delay = self.renew_interval
         while not self._stop_event.wait(delay):
