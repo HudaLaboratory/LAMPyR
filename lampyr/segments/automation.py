@@ -6,6 +6,7 @@ Created on Thu Oct 1 17:31:16 2026
 """
 from dataclasses import dataclass, field
 from lampyr.segments.abstract import Segment
+from lampyr.rigs.services import ColonyLockActive
 from abc import abstractmethod
 
 @dataclass
@@ -31,16 +32,22 @@ class AutomationSegment(Segment):
         self._dump_reducetorepresentations += ['joblist']
 
     def execute(self):
-        self.notify('Classifying Jobs')
+        self.log_notice('Classifying Jobs')
         self.classify_jobs()
-        self.notify(f'Jobs are {self._colonyjobs}')
+        self.log_notice(f'Jobs are {self._colonyjobs}')
+        self.log_info(f'Session jobs are {self._sessionjobs}')
 
     def request_newjob(self):
         """Yield available job classes, holding their reservation while paused.
 
-        Colony jobs are attempted once per pass; colony completion tracking
-        and arbitrary jobs are not implemented yet. Session jobs are filtered
-        by recorded version and share one lease for the whole session.
+        Colony jobs are attempted once per pass. After trying them, raise
+        ColonyLockActive if a colony reservation remains active, even when
+        there are no session candidates. It also propagates if a colony lock
+        appears during session acquisition. Retry with a new iterator later.
+        Colony jobs are filtered by version and daily UTC/interval completion;
+        completion is rechecked after acquiring each reservation. Arbitrary jobs
+        are not implemented yet. Session jobs are filtered by recorded version
+        and share one lease for the whole session.
         Close the iterator explicitly if stopping early to release its lease.
         Execution, completion marking, and query handoff belong to the caller.
         """
@@ -49,20 +56,31 @@ class AutomationSegment(Segment):
             return
         reservations = self.rig.jobreservation
 
-        for job in self._colonyjobs:
-            try:
-                lease = reservations.acquire_colony(job.slug or job.__name__)
-            except FileExistsError:
-                continue
-            self._joblease = lease
-            try:
-                if lease.lost:
-                    raise RuntimeError("Automation job reservation was lost")
-                yield job
-            finally:
-                self._joblease = None
-                reservations.release_file(lease)
+        if self._colonyjobs:
+            colony_tracker = self.rig.colonyjobtracker
+            colony_jobs = [(job.slug or job.__name__, job.version, job.interval_seconds)
+                           for job in self._colonyjobs]
+            pending = colony_tracker.pending_jobs(colony_jobs)
+            for job, identity in zip(self._colonyjobs, colony_jobs):
+                if identity not in pending:
+                    continue
+                try:
+                    lease = reservations.acquire_colony(identity[0])
+                except FileExistsError:
+                    continue
+                self._joblease = lease
+                try:
+                    # Another worker may have completed this job since discovery.
+                    if not colony_tracker.pending_jobs([identity]):
+                        continue
+                    if lease.lost:
+                        raise RuntimeError("Automation job reservation was lost")
+                    yield job
+                finally:
+                    self._joblease = None
+                    reservations.release_file(lease)
 
+        reservations.raise_if_colony_locked()
         if not self._sessionjobs:
             return
         tracker = self.rig.sessionjobtracker
@@ -70,6 +88,8 @@ class AutomationSegment(Segment):
         for mouse_id, session_id in tracker.candidate_sessions(jobs):
             try:
                 lease = reservations.acquire_session(session_id)
+            except ColonyLockActive:
+                raise
             except FileExistsError:
                 continue
             self._joblease = lease
@@ -112,10 +132,13 @@ class Job(Segment):
     
 @dataclass
 class ColonyJob(Job):
+    """Colony-wide job, eligible once per UTC calendar day by default.
+
+    Set interval_seconds to a finite positive duration to use elapsed time
+    since successful completion instead (e.g. 3600 for hourly recurrence).
+    Increment version to invalidate completion regardless of the schedule.
     """
-    Base class for colony-wide jobs
-    """
-    pass
+    interval_seconds: float | None = None
 
 @dataclass
 class SessionJob(Job):

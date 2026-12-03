@@ -15,6 +15,10 @@ from uuid import uuid4
 from lampyr.rigs.abstract import AbstractService
 
 
+class ColonyLockActive(FileExistsError):
+    """An active colony reservation prevents proceeding to session work."""
+
+
 @dataclass
 class Lease:
     """A claim whose lost property signals release, expiry, or lost ownership."""
@@ -154,6 +158,14 @@ class AutomationCoordinationService(AbstractService):
             raise ValueError(f"Invalid lease record: {path}")
         return record
 
+    def raise_if_colony_locked(self):
+        """Raise ColonyLockActive if any unexpired colony reservation exists."""
+        with self._state_lock, self.gate():
+            now = time.time()
+            for path in self.lock_dir.glob("colony_*.lock"):
+                if self._read_lease(path)["expires_at"] > now:
+                    raise ColonyLockActive("A colony job reservation is active")
+
     def lock(self, scope, resource_id):
         """Check conflicts and atomically claim a resource under the gate."""
         filename = f"{scope}_{quote(str(resource_id), safe='')}.lock"
@@ -178,7 +190,7 @@ class AutomationCoordinationService(AbstractService):
                         raise FileExistsError(
                             "A colony job cannot overlap with session locks")
                 elif scope == "session" and active["colony"]:
-                    raise FileExistsError(
+                    raise ColonyLockActive(
                         "Session locks cannot overlap with a colony job")
 
                 lease = Lease(lock_path, uuid4().hex, time.time() + self.lease_seconds)

@@ -1,6 +1,8 @@
 """Hardware-free automation rig and automation-only components."""
 
+from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 from urllib.parse import quote
 
@@ -20,11 +22,82 @@ class JobReservation(Component):
     def acquire_session(self, sessionid):
         return self.coordination.lock("session", sessionid)
 
+    def raise_if_colony_locked(self):
+        return self.coordination.raise_if_colony_locked()
+
     def acquire_arbitrary(self, resource_id):
         return self.coordination.lock("arbitrary", resource_id)
 
     def release_file(self, lease):
         return self.coordination.release_file(lease)
+
+
+class ColonyJobTracker(Component):
+    """Track successful colony runs by version and UTC completion time.
+
+    A job runs once per UTC calendar day by default. Supplying interval_seconds
+    instead makes it eligible after that many seconds since successful completion.
+    """
+
+    def setup(self, coordination):
+        self.coordination = coordination
+        self.runs_dir = coordination.automation_dir / ".runs" / "colony"
+
+    def pending_jobs(self, jobs):
+        """Return pending ``(jobid, version, interval_seconds)`` triples.
+
+        Use None for interval_seconds to request daily UTC recurrence.
+        Missing, malformed, older-version, or stale markers leave a job pending.
+        """
+        now = datetime.now(timezone.utc)
+        return [(jobid, version, interval_seconds)
+                for jobid, version, interval_seconds in jobs
+                if not self._is_processed(jobid, version, interval_seconds, now)]
+
+    def mark_completed(self, jobid, version):
+        """Record success after results are saved, while holding the reservation.
+
+        The caller must hold a valid colony-job lease. Yielding a job or a failed
+        attempt must not call this method or advance its recurrence clock.
+        """
+        marker = self.runs_dir / f"{quote(str(jobid), safe='')}.json"
+        with self.coordination.gate():
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            record = {
+                "version": version,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            temporary = marker.with_suffix(".tmp")
+            try:
+                temporary.write_text(json.dumps(record), encoding="utf-8")
+                temporary.replace(marker)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def _is_processed(self, jobid, version, interval_seconds, now):
+        if interval_seconds is not None and (
+                type(interval_seconds) not in (int, float)
+                or not math.isfinite(interval_seconds) or interval_seconds <= 0):
+            raise ValueError("interval_seconds must be None or a finite positive number")
+        marker = self.runs_dir / f"{quote(str(jobid), safe='')}.json"
+        try:
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or not record["version"] >= version:
+                return False
+            timestamp = record["completed_at"]
+            if not isinstance(timestamp, str):
+                return False
+            completed_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if completed_at.utcoffset() is None:
+                return False
+            completed_at = completed_at.astimezone(timezone.utc)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            return False
+        if completed_at > now:
+            return False
+        if interval_seconds is None:
+            return completed_at.date() == now.date()
+        return (now - completed_at).total_seconds() < interval_seconds
 
 
 class SessionJobTracker(Component):
@@ -106,6 +179,7 @@ class AutomationRig(AbstractHardwareRig):
         coordination = AutomationCoordinationService(automation_dir)
         self.register_service("coordination", coordination)
         self.register_component("jobreservation", JobReservation(coordination))
+        self.register_component("colonyjobtracker", ColonyJobTracker(coordination))
         self.register_component("sessionjobtracker", SessionJobTracker(self.config, coordination))
 
     def start(self):
