@@ -25,8 +25,15 @@ class AutomationSegment(Segment):
     _mouseid: str = field(default=None, init=False, repr=False)
     _sessionid: str = field(default=None, init=False, repr=False)
 
+    def _configure(self):
+        """Extend base dump configuration to represent job classes as a string."""
+        super()._configure()
+        self._dump_reducetorepresentations += ['joblist']
+
     def execute(self):
+        self.notify('Classifying Jobs')
         self.classify_jobs()
+        self.notify(f'Jobs are {self._colonyjobs}')
 
     def request_newjob(self):
         """Yield available job classes, holding their reservation while paused.
