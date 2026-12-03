@@ -173,10 +173,14 @@ class Camera(Component):
 
     def get_framecount_inlast(self, seconds):
         cutoff = time.time() - seconds
+        return self.get_framecount_since(cutoff)
+    
+    def get_framecount_since(self, cutoff):
         return len(
             self.cam.data._scanback('cam_frame_times',
                                     lambda r: r['unix_time'] > cutoff)
         )
+        
     
     def get_total_frames(self):
         idx = 0
