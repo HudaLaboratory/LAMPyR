@@ -152,7 +152,13 @@ not a current validation result.
   None under the promoted loader's existing behavior, so automation handles both
   None and expected loading exceptions. Unexpected loading exceptions propagate.
 
-### Scheduled TUI runs
+### TUI automation runs
+- `RUN AUTOMATION` appears below `SETUP TIMED AUTOMATION` when automated tasks are enabled.
+  It selects an imported concrete automation and starts immediately without
+  editing the schedule or its launch marker. Completion/recurrence filtering is
+  unchanged; it is not a force-rerun action. Active runs/calibration or an already
+  connected rig block launch. Scheduled and immediate launches share
+  `LampyrApp.start_automation_run()` and the same hardware-free run screen.
 - `ScheduledRunScreen` prepares a temporary `RigManager` selecting `AutomationRig`
   before loading the `AUTOMATION` sentinel mouse. It does not persist a rig
   selection or connect the configured physical rig, and refuses to replace an

@@ -231,7 +231,13 @@ MainScreen {
 }
 
 #btn-automated-task {
-    background: #8a3324;
+    background: #007700;
+    color: white;
+    min-height: 3;
+}
+
+#btn-run-automation {
+    background: #0055cc;
     color: white;
     min-height: 3;
 }

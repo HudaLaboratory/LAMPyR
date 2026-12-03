@@ -37,8 +37,9 @@ The main screen shows the configured rig name as ASCII art and these buttons:
 1. `RUN`
 2. `ADVANCED`
 3. `CALIBRATE`
-4. `AUTOMATED TASK` when automated tasks are enabled
-5. `QUIT`
+4. `SETUP TIMED AUTOMATION` when automated tasks are enabled
+5. `RUN AUTOMATION` when automated tasks are enabled
+6. `QUIT`
 
 The rig name comes from `config['rig.name']`. If no rig name is configured, the title falls back to `Lampyr`. Automated tasks can be enabled during initial `lampyr configure` setup or later through setting 5 in the configuration menu.
 
@@ -106,7 +107,7 @@ When `RUN` is tapped, these values are passed as keyword arguments to `Lampyr.ru
 
 ## Automated task workflow
 
-When automated tasks are enabled, tap `AUTOMATED TASK` to configure the rig's single recurring schedule.
+When automated tasks are enabled, tap `SETUP TIMED AUTOMATION` to configure the rig's single recurring schedule.
 
 1. Select a concrete `AutomationSegment` subclass. No mouse ID is requested.
 2. Set the start and end of the daily local-time window using strict 24-hour `HH:MM` values.
@@ -119,6 +120,14 @@ Both ordinary ranges such as `09:00`–`10:00` and overnight ranges such as `22:
 Automation subclasses and their jobs must be imported before `Lampyr` builds its behavior registry, normally through the configured plugin folder. The top-level `run_automation.py` example is not automatically imported by `lampyr go`.
 
 The schedule launches at most one automation pass per logical daily window. Job completion/version and daily/interval rules determine which jobs are eligible within that pass; a job's recurrence interval does not independently relaunch the TUI run. The window end currently limits launch eligibility only—it does not stop an ongoing analysis or reservation retry wait.
+
+## RUN AUTOMATION workflow: run immediately
+
+Tap `RUN AUTOMATION`, directly below `SETUP TIMED AUTOMATION`, to open **Select Automation to Run Now**. Select an imported concrete `AutomationSegment` subclass (for example, `TestAutomation`) to start it immediately. No mouse ID, time window, or task-parameter screen is requested. The `None`/clear-schedule option is not shown in this selector.
+
+Immediate launches reuse the hardware-free automation run screen, `AUTOMATION` sentinel mouse, logging, `ABORT`, output publication, and manager-restoration behavior. They do not edit the configured task/times or the schedule's `last_run_window` marker, and can run outside the scheduled window. Active runs/calibration and an already connected rig still block launch.
+
+Job completion/version and daily/interval rules remain in effect: this is **run now**, not **force rerun completed jobs**. On return, the normal heartbeat still runs and may independently launch a due scheduled pass whose window has not yet been attempted.
 
 ## Run screen
 
@@ -154,15 +163,15 @@ After a session ends, the action button changes to a return button:
 
 Returning cancels the post-session animal-left timer. Returning from a manual run also invokes the heartbeat immediately.
 
-### Scheduled run screen
+### Automation run screen (scheduled and immediate)
 
-A due automated segment opens a scheduled run screen that reuses the normal session log and `ABORT` control. It creates the `AUTOMATION` mouse if necessary and explicitly loads it before every scheduled run, ensuring a previously loaded real mouse cannot receive the automated session.
+A due scheduled segment or a `RUN AUTOMATION` selection opens the shared automation run screen, reusing the normal session log and `ABORT` control. It creates the `AUTOMATION` mouse if necessary and explicitly loads it before every scheduled run, ensuring a previously loaded real mouse cannot receive the automated session.
 
 Before loading that sentinel mouse, the screen installs a temporary `RigManager` selecting `AutomationRig`. It refuses to start if another rig is already connected, and clears the previous session reference so an early startup failure cannot save a prior behavioral session in the automation context. The saved `rig.rig_type`, physical rig configuration, and original manager are not modified.
 
 On completion or abort, the screen closes/saves the automation run and restores the original rig manager before returning to the main screen or invoking its heartbeat. Cleanup/save failures are surfaced as GUI error notifications. Startup errors also produce an error notification. The inherited manual-run completion handler is suppressed, avoiding a second close and the animal-left timer.
 
-Scheduled runs automatically return to the main menu after success, abort, or error. Existing heartbeat calibration priority is unchanged: physical-rig calibration can still delay the scheduled launch. Once launched, the run's own readiness checks and connection use only `AutomationRig`.
+Scheduled and immediate automation runs automatically return to the main menu after success, abort, or error. Existing heartbeat calibration priority is unchanged: physical-rig calibration can still delay the scheduled launch. Once launched, the run's own readiness checks and connection use only `AutomationRig`.
 
 ### Post-session animal-left alert
 

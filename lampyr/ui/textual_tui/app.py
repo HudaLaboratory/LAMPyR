@@ -387,7 +387,7 @@ def _discover_task_names(behaviors: dict) -> list[str]:
 
 
 def _discover_automation_names(behaviors: dict) -> list[str]:
-    """Return registered, concrete ``AutomationSegment`` names for scheduling."""
+    """Return registered, concrete ``AutomationSegment`` names for automation selectors."""
     return _discover_segment_names(behaviors, AutomationSegment)
 
 
@@ -398,24 +398,27 @@ class BehaviorSelectScreen(Screen):
         mouseid: str | None = None,
         *,
         scheduling: bool = False,
+        automation: bool = False,
         on_task_selected: Callable[[str], None] | None = None,
     ):
         super().__init__()
-        self._mouseid = None if scheduling else mouseid
+        self._automation = scheduling or automation
+        self._mouseid = None if self._automation else mouseid
         self._scheduling = scheduling
         self._on_task_selected = on_task_selected
 
     def compose(self) -> ComposeResult:
-        header = (
-            "Select Automated Task to Schedule"
-            if self._scheduling
-            else f"Select Behavior  ·  Mouse: {self._mouseid}"
-        )
+        if self._scheduling:
+            header = "Select Automated Task to Schedule"
+        elif self._automation:
+            header = "Select Automation to Run Now"
+        else:
+            header = f"Select Behavior  ·  Mouse: {self._mouseid}"
         yield Label(header, id="behsel-header")
         yield Button("◀  RETURN TO MAIN", id="behsel-return")
         segment_names = (
             _discover_automation_names(self.app.lampyr.behaviors)
-            if self._scheduling
+            if self._automation
             else _discover_task_names(self.app.lampyr.behaviors)
         )
         with VerticalScroll(id="behavior-list"):
@@ -443,11 +446,13 @@ class BehaviorSelectScreen(Screen):
     @on(Button.Pressed, ".behavior-btn")
     def on_behavior(self, event: Button.Pressed) -> None:
         behavior_name = str(event.button.label)
-        if self._scheduling:
+        if self._automation:
             if self._on_task_selected is not None:
                 self._on_task_selected(behavior_name)
-            else:
+            elif self._scheduling:
                 self.app.push_screen(ScheduleTimeScreen(behavior_name))
+            else:
+                self.app.start_automation_run(behavior_name)
             return
         self.app.push_screen(TaskParamScreen(self._mouseid, behavior_name))
 
@@ -793,7 +798,7 @@ class RunScreen(Screen):
 
 
 class ScheduledRunScreen(RunScreen):
-    """Run automation with a temporary hardware-free manager and sentinel mouse."""
+    """Run scheduled or immediate automation with a hardware-free manager."""
 
     AUTOMATION = "AUTOMATION"
 
@@ -853,7 +858,7 @@ class ScheduledRunScreen(RunScreen):
             # Aborts before Lampyr.run() starts must not taint the next manual run.
             lampyr._user_aborted = False
         if event.error:
-            self.app.notify('Scheduled automation ended with an error.', severity='error', timeout=10)
+            self.app.notify('Automation run ended with an error.', severity='error', timeout=10)
         self.app._return_to_main()
 
 
@@ -871,7 +876,8 @@ class MainScreen(Screen):
             yield Button("ADVANCED",  id="btn-advanced",  classes="main-btn")
             yield Button("CALIBRATE", id="btn-calibrate", classes="main-btn")
             if self.app.lampyr.config.get("lampyr.enable_automated_tasks"):
-                yield Button("AUTOMATED TASK", id="btn-automated-task", classes="main-btn")
+                yield Button("SETUP TIMED AUTOMATION", id="btn-automated-task", classes="main-btn")
+                yield Button("RUN AUTOMATION", id="btn-run-automation", classes="main-btn")
             yield Button("✕  QUIT",   id="btn-quit",      classes="main-btn")
 
     # ── RUN ──────────────────────────────────────────────────────────────
@@ -930,6 +936,11 @@ class MainScreen(Screen):
     def _on_automated_task_selected(self, behavior_name: str) -> None:
         """Open time configuration without persisting an incomplete schedule."""
         self.app.push_screen(ScheduleTimeScreen(behavior_name))
+
+    @on(Button.Pressed, "#btn-run-automation")
+    def on_run_automation(self) -> None:
+        """Select an automation to run immediately without editing its schedule."""
+        self.app.push_screen(BehaviorSelectScreen(automation=True))
 
     # ── CALIBRATE ────────────────────────────────────────────────────────
 
@@ -992,17 +1003,26 @@ class LampyrApp(App):
         self._heartbeat()
 
     def start_scheduled_run(self) -> bool:
-        """Launch imported automation from the idle main screen, without hardware."""
-        if not isinstance(self.screen, MainScreen) or any(
+        """Launch the configured automation without changing its schedule marker."""
+        if not isinstance(self.screen, MainScreen):
+            return False
+        return self.start_automation_run(self.lampyr.config.get("lampyr.automated_task.task"))
+
+    def start_automation_run(self, task_class_name: str) -> bool:
+        """Launch selected automation without writing scheduling configuration."""
+        selecting_automation = (
+            isinstance(self.screen, BehaviorSelectScreen)
+            and self.screen._automation and not self.screen._scheduling
+        )
+        if (not isinstance(self.screen, MainScreen) and not selecting_automation) or any(
                 isinstance(screen, (RunScreen, CalibrationScreen, CalibrationConfirmScreen))
                 for screen in self.screen_stack):
             return False
         if self.lampyr.rigmanager.connected:
             self.notify(
-                'Cannot start scheduled automation while a rig is connected.',
+                'Cannot start automation while a rig is connected.',
                 severity='error', timeout=10)
             return False
-        task_class_name = self.lampyr.config.get("lampyr.automated_task.task")
         task_class = None
         if isinstance(task_class_name, str):
             task_class = getattr(self.lampyr, "behaviors", {}).get(task_class_name)
@@ -1014,7 +1034,7 @@ class LampyrApp(App):
         ):
             if task_class_name:
                 self.notify(
-                    f"Scheduled automation is not a valid segment: {task_class_name}",
+                    f"Automation is not a valid segment: {task_class_name}",
                     severity="error",
                     timeout=5,
                 )

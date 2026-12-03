@@ -10,7 +10,6 @@ import numpy as np
 import threading
 import time
 
-
 class SerialInterface_ArduinoTRV(AbstractInterface):
     def setup(self, baud=115200, timeout=1):
         self.baud = baud
