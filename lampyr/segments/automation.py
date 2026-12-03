@@ -76,6 +76,8 @@ class AutomationSegment(Segment):
         session. Colony jobs receive a separate Colony handle; arbitrary jobs
         have no automatic analysis input. All jobs inherit the automation run's
         recording session through parent=self, not the historical source session.
+        Source-session file access/decoding failures are logged and skipped,
+        leaving completion markers unchanged so a later pass can retry.
         Close the iterator explicitly if stopping early to release its lease and
         input references. Execution and completion marking belong to the caller.
         """
@@ -150,8 +152,14 @@ class AutomationSegment(Segment):
                     continue
                 if lease.lost:
                     raise RuntimeError("Automation job reservation was lost")
-                source_session = tracker.colony.sessions.load_session_from_id(
-                    session_id, mouse_id)
+                try:
+                    source_session = tracker.colony.sessions.load_session_from_id(
+                        session_id, mouse_id)
+                except (OSError, ValueError) as error:
+                    self.log_warning(
+                        f'Skipping session {mouse_id}/{session_id}: '
+                        f'unable to load source files ({type(error).__name__}: {error})')
+                    continue
                 for job_class, identity in zip(self._sessionjobs, jobs):
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")

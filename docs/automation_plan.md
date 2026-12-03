@@ -44,6 +44,10 @@ not a current validation result.
   - Session jobs receive `source_session`, loaded once under the session lease
     and shared as read-only input across its pending jobs, plus saved provenance
     fields `source_mouse_id` and `source_session_id`.
+  - Source-session file access/decoding failures (`OSError`/`ValueError`) log the
+    target IDs and error, release the reservation, and skip to the next session
+    without marking completion. Unexpected errors, aborts, and job execution
+    failures still propagate.
   - `job.session` remains the automation recording session. Analysis objects are
     excluded from dumps; the iterator releases input references and reservations
     on completion, close, or initialization/execution failure.
