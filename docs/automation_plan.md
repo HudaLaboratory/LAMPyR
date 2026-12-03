@@ -26,6 +26,8 @@ not a current validation result.
   (`acquire_colony` / `acquire_session` / `acquire_arbitrary`).
 - `SessionJobTracker` — colony discovery + `candidate_sessions(jobs)` filtering
   (version-aware) + `mark_completed(jobid, version, session_id)`.
+  `candidate_session_metadata(jobs)` additionally supplies copied history metadata
+  from `colony.sessions().entries()` without loading full session JSON/HDF5 files.
 - `ColonyJobTracker` — `pending_jobs(jobs)` accepts
   `(jobid, version, interval_seconds)` triples; `mark_completed(jobid, version)`
   stores the version and UTC `completed_at` timestamp atomically under
@@ -39,13 +41,27 @@ not a current validation result.
   completion after acquiring their reservation. It yields initialized colony,
   arbitrary, then session job instances with `parent=self` while holding the
   appropriate reservation.
-  - Colony jobs receive a separate `colony` handle using a non-syncing config
-    snapshot with failsafe publication disabled, isolating tracker query state.
-  - Session jobs receive `source_session`, loaded once under the session lease
-    and shared as read-only input across its pending jobs, plus saved provenance
-    fields `source_mouse_id` and `source_session_id`.
-  - Source-session file access/decoding failures (`OSError`/`ValueError`) log the
-    target IDs and error, release the reservation, and skip to the next session
+  - Colony jobs receive a separate query-based `Colony` handle using a non-syncing
+    config snapshot with failsafe publication disabled. Both these handles and
+    the tracker's colony use `keep="none"` to avoid retaining source sessions or
+    stale mouse histories across discovery passes.
+  - Before session reservation/loading, pending session-job classes receive
+    independent copies of history metadata through
+    `SessionJob.is_valid_session(metadata) -> bool` (default True).
+    False skips only that job/session without markers or output cleanup;
+    validation exceptions log a traceback and skip it for the pass. Aborts
+    propagate. Rejected/error candidates are reconsidered on later runs.
+    Metadata includes canonical `mouseid`/`sessionid` and recorded history fields
+    such as `rootslug`, `starttime`, `year`/`month`/`day`, and counters when present.
+    Nested task/type metadata is not synthesized, nor are current mouse settings
+    substituted for missing historical fields. Only actual bool results are valid.
+  - Accepted session jobs receive `source_session`, loaded once under the session
+    lease and shared as read-only input across its pending jobs, plus saved
+    provenance fields `source_mouse_id` and `source_session_id`. Completion is
+    rechecked after reservation for only the accepted jobs.
+  - Source-session file access/decoding failures (`OSError`/`ValueError`), including
+    loaders returning None for skipped files, log the target IDs and error,
+    release the reservation, and skip to the next session
     without marking completion. Unexpected discovery/loading errors and aborts
     still propagate.
   - `job.session` remains the automation recording session. Analysis objects are
@@ -59,6 +75,11 @@ not a current validation result.
     responsive aborts. Normal exhaustion still ends iteration; idle polling for
     new work is not enabled. No overall run deadline or scheduled-window end is
     enforced during discovery/waiting yet.
+  - Debug logging traces discovery pass numbers and candidate counts, completion/
+    applicability skips, reservation attempts/conflicts/acquisition/release,
+    context loading, colony-blocked waits, retry wakeups, shutdown, and exhaustion.
+    These use `log_debug()` (displayed with `_verbose=True`); no push notifications
+    are generated. The existing throttled colony-wait info message remains.
 - `AutomationSegment.execute()` calls each yielded instance's `run()`, rechecks
   the lease, and marks successful colony/session jobs complete before deleting
   the local instance and advancing. Arbitrary jobs have no completion marker.
@@ -66,9 +87,58 @@ not a current validation result.
   skip completion marking, and continue to the next job. The failed local
   instance is deleted and the iterator retains ownership of lease cleanup.
   Aborts, lease-check failures, and completion-marker errors still stop the pass
-  and close the iterator. Jobs must persist required analysis outputs before
-  `run()` returns successfully; the automation recording session is saved
-  separately during shutdown.
+  and close the iterator. Colony/session `Job.run()` now publishes managed
+  outputs before returning successfully; the automation recording session is
+  saved separately during shutdown.
+
+### Job outputs
+- Colony/session jobs write files into `self.output_dir`, a temporary local
+  `Path` under `<local AppData>/lampyr/automation_tmp/`. This private-backed
+  property is not included in segment dumps and is unavailable outside a run.
+- `Job.run()` checks the active reservation, removes the selected job's existing
+  result directory before execution, and runs the job in a fresh local directory.
+  Cleanup is limited to validated job-specific paths; path traversal, reserved
+  Windows names, symlinks, and junctions/reparse points are rejected.
+- Final destinations, relative to `lampyr.mice_directory`:
+  - Colony: `AUTOMATION/lampyr_automatedanalysis/<jobid>/`
+  - Session: `<mouseid>/lampyr_automatedanalysis/<source_session_id>/<jobid>/`
+- On success, outputs are copied to a unique hidden staging directory alongside
+  the target. `_lampyr_manifest.json` records job identity/version, source IDs,
+  UTC completion time, automation session ID, and the produced file list. This
+  filename is reserved. The staged output directory is then renamed into place
+  on the destination volume, avoiding partially copied final results.
+- The active lease is checked before cleanup and before/after the publication
+  copy. Completion marking remains in `AutomationSegment.execute()` and happens
+  only after publication and local temporary cleanup succeed. Publication errors
+  follow the ordinary job-error policy: log, skip completion, and continue.
+- `job.result_dir` is the final target as a JSON-safe string recorded in the run
+  session; it is an intended location, not proof of successful publication.
+- Normal failures/aborts clean local and destination staging directories. Hard
+  process termination or an unavailable filesystem can leave staging remnants;
+  these are never treated as published results. Deleting old results first means
+  a failed rerun does not retain the previous successful result directory.
+- Arbitrary jobs keep the normal segment lifecycle without automatic output
+  directories/publication. Their output location remains undefined.
+- Dummy jobs in `run_automation.py` still only log; successful runs publish the
+  framework manifest even with no user-generated files. Existing completion
+  markers still apply; increment an example's version to exercise a fresh run.
+
+### Colony analysis interface
+- `lampyr.analysis.colony` now contains the query-based implementation formerly
+  in `colony2.py`. `from lampyr.analysis import Colony` uses that implementation;
+  the package also exports `MouseQuery` and `SessionQuery`.
+- `lampyr.analysis.colony2` is a compatibility re-export of the same classes,
+  not a second implementation. The legacy mutable `RetreiveSessions`/
+  `RetreiveMice`/`focus_mouse` interface has been removed.
+- Use `colony.mice().ids()`, `colony.sessions().ids()`,
+  `colony.sessions().entries()`, and `colony.load_session(sessionid, mouseid)`.
+  Chain query filters instead of setting shared retrieval settings.
+- Automation normalizes history entries to include `mouseid` and `sessionid`,
+  preserving aliases/other recorded fields for `is_valid_session()`.
+- The general Colony default still caches sessions; automation explicitly sets
+  `keep="none"` and `skip_bad_sessions=False`. Missing files can still return
+  None under the promoted loader's existing behavior, so automation handles both
+  None and expected loading exceptions. Unexpected loading exceptions propagate.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -99,12 +169,12 @@ not a current validation result.
 
 ## Remaining
 
-1. **Implement real analysis result persistence**
+1. **Implement real analysis jobs**
    - Jobs receive colony/source-session inputs and run as child segments,
      inheriting the automation run's mouse/session context for recording.
-   - Implement analysis-specific output persistence inside jobs before successful
-     return. Completion marking is automatic after `run()` and a lease check;
-     it does not wait for the automation recording session to be saved.
+   - Replace dummy jobs with analyses that write their outputs into
+     `self.output_dir`. Managed publication and completion ordering are now wired;
+     manually verify reruns, replacement, publication failures, and cleanup.
 
 2. **Finish job-scope semantics**
    - Session jobs have versioned completion markers and reservation filtering.
