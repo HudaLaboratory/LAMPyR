@@ -12,6 +12,9 @@ from typing import List
 import random
 
 
+SYSTEM_MOUSE_IDS = frozenset({"UNKNOWN_MOUSE", "AUTOMATION"})
+
+
 def uniqueid(type, name=None):
     """
     Generate a unique identifier string with an optional name component.
@@ -155,6 +158,7 @@ class Session:
     starttime: float = field(default_factory=time.time)
     endtime: float = None
     uniquesessionid: str = field(default_factory=lambda: uniqueid('session'))
+    metadata: dict = field(default_factory=dict)
 
     # Mouseid
     mouseid: str = None

@@ -5,6 +5,7 @@ Launched via: lampyr go
 """
 
 import ctypes
+import inspect
 import re as _re
 import threading
 import time
@@ -22,7 +23,10 @@ from textual.widgets import Button, Footer, Label, RichLog
 
 from lampyr import Lampyr
 from lampyr import actions
+from lampyr.managers.hardware import RigManager
+from lampyr.rigs.automationrig import AutomationRig
 from lampyr.segments.behavior import Task
+from lampyr.segments.automation import AutomationSegment
 
 
 # ---------------------------------------------------------------------------
@@ -85,28 +89,95 @@ class TUIInputBridge:
 # NumpadModal — touch-friendly numeric / ID entry
 # ---------------------------------------------------------------------------
 
+
+def _parse_local_time(value: str | None) -> int | None:
+    """Return minutes since midnight for a strict canonical local time."""
+    if not isinstance(value, str) or not _re.fullmatch(
+        r"(?:[01]\d|2[0-3]):[0-5]\d", value
+    ):
+        return None
+    hour, minute = (int(part) for part in value.split(":"))
+    return hour * 60 + minute
+
+
+def _is_valid_local_time(value: str | None) -> bool:
+    """Return whether *value* is a canonical 24-hour local time."""
+    return _parse_local_time(value) is not None
+
+
+def _active_scheduled_window(
+    start_value: str | None,
+    end_value: str | None,
+    now=None,
+) -> str | None:
+    """Return the start date of the active local schedule window.
+
+    The returned ISO date is the logical window identifier.  In an overnight
+    window, times after midnight therefore retain the previous day's start
+    date.  ``time.localtime`` is used by default so the scheduler follows the
+    machine's local clock rather than UTC.
+    """
+    start = _parse_local_time(start_value)
+    end = _parse_local_time(end_value)
+    if start is None or end is None:
+        return None
+
+    if now is None:
+        now = time.localtime()
+    current_minutes = now.tm_hour * 60 + now.tm_min
+    from datetime import date, timedelta
+
+    current_date = date(now.tm_year, now.tm_mon, now.tm_mday)
+    if start <= end:
+        if start <= current_minutes <= end:
+            return current_date.isoformat()
+        return None
+
+    # An overnight window belongs to today's start date before midnight and
+    # yesterday's start date after midnight.
+    if current_minutes >= start:
+        return current_date.isoformat()
+    if current_minutes <= end:
+        return (current_date - timedelta(days=1)).isoformat()
+    return None
+
+
 class NumpadModal(ModalScreen):
     """Touch-friendly numpad modal.
 
     mode='float'  →  decimal point key; validates as float on OK
     mode='int'    →  no decimal key; validates as int on OK
     mode='id'     →  dash key; validates as non-empty string on OK
+    mode='time'   →  colon key; validates canonical HH:MM on OK
     """
 
-    def __init__(self, prompt: str, mode: str = "float", calibration: bool = False):
+    def __init__(
+        self,
+        prompt: str,
+        mode: str = "float",
+        calibration: bool = False,
+        initial_value: str = "",
+    ):
         super().__init__()
         self._prompt = prompt
         self._mode = mode
         self._calibration = calibration
-        self._current = ""
+        self._current = initial_value if mode == "time" else ""
         self._pending = ""   # value awaiting confirmation
 
     def compose(self) -> ComposeResult:
-        extra_label = "." if self._mode == "float" else "-"
+        extra_label = (
+            "."
+            if self._mode == "float"
+            else (":" if self._mode == "time" else "-")
+        )
         classes = "numpad-calibration" if self._calibration else ""
         with Container(id="numpad-modal", classes=classes):
             yield Label(self._prompt, id="numpad-prompt")
-            yield Label("0" if self._mode == "float" else "", id="numpad-display")
+            yield Label(
+                self._current or ("0" if self._mode == "float" else ""),
+                id="numpad-display",
+            )
             # ── Entry widgets ──────────────────────────────
             with Container(id="numpad-grid"):
                 yield Button("7", id="n7",    classes="numpad-digit")
@@ -182,6 +253,11 @@ class NumpadModal(ModalScreen):
                         self._show_confirm(val)
                     except (ValueError, TypeError):
                         self.query_one("#numpad-display", Label).update("invalid!")
+            elif self._mode == "time":
+                if _is_valid_local_time(val):
+                    self._show_confirm(val)
+                else:
+                    self.query_one("#numpad-display", Label).update("invalid!")
             else:
                 if val:
                     self._show_confirm(val)
@@ -196,6 +272,8 @@ class NumpadModal(ModalScreen):
                 self._current += "."
             elif self._mode == "id":
                 self._current += "-"
+            elif self._mode == "time" and ":" not in self._current:
+                self._current += ":"
             elif self._mode == "int" and self._current == "":
                 self._current = "-"
         else:
@@ -288,32 +366,213 @@ class CalibrationScreen(Screen):
 
 
 # ---------------------------------------------------------------------------
-# BehaviorSelectScreen — pick a behavior (ADVANCED flow)
+# BehaviorSelectScreen — pick a behavior for a mouse or an automated task
 # ---------------------------------------------------------------------------
+
+
+def _discover_segment_names(behaviors: dict, segment_type: type) -> list[str]:
+    """Return registered, concrete segment names of the requested type."""
+    return [
+        name for name, cls in behaviors.items()
+        if isinstance(cls, type)
+        and issubclass(cls, segment_type)
+        and cls is not segment_type
+        and not inspect.isabstract(cls)
+    ]
+
+
+def _discover_task_names(behaviors: dict) -> list[str]:
+    """Return registered, concrete ``Task`` names for manual run screens."""
+    return _discover_segment_names(behaviors, Task)
+
+
+def _discover_automation_names(behaviors: dict) -> list[str]:
+    """Return registered, concrete ``AutomationSegment`` names for automation selectors."""
+    return _discover_segment_names(behaviors, AutomationSegment)
+
 
 class BehaviorSelectScreen(Screen):
 
-    def __init__(self, mouseid: str):
+    def __init__(
+        self,
+        mouseid: str | None = None,
+        *,
+        scheduling: bool = False,
+        automation: bool = False,
+        on_task_selected: Callable[[str], None] | None = None,
+    ):
         super().__init__()
-        self._mouseid = mouseid
+        self._automation = scheduling or automation
+        self._mouseid = None if self._automation else mouseid
+        self._scheduling = scheduling
+        self._on_task_selected = on_task_selected
 
     def compose(self) -> ComposeResult:
-        yield Label(
-            f"Select Behavior  ·  Mouse: {self._mouseid}",
-            id="behsel-header",
+        if self._scheduling:
+            header = "Select Automated Task to Schedule"
+        elif self._automation:
+            header = "Select Automation to Run Now"
+        else:
+            header = f"Select Behavior  ·  Mouse: {self._mouseid}"
+        yield Label(header, id="behsel-header")
+        yield Button("◀  RETURN TO MAIN", id="behsel-return")
+        segment_names = (
+            _discover_automation_names(self.app.lampyr.behaviors)
+            if self._automation
+            else _discover_task_names(self.app.lampyr.behaviors)
         )
-        user_behaviors = [
-            name for name, cls in self.app.lampyr.behaviors.items()
-            if issubclass(cls, Task) and cls is not Task
-        ]
         with VerticalScroll(id="behavior-list"):
-            for name in user_behaviors:
+            for name in segment_names:
                 yield Button(name, classes="behavior-btn")
+            if self._scheduling:
+                yield Button("None", id="behsel-none")
+
+    @on(Button.Pressed, "#behsel-return")
+    def on_return_to_main(self) -> None:
+        for screen in reversed(self.app.screen_stack):
+            if isinstance(screen, MainScreen):
+                screen.pop_until_active()
+                return
+        self.app.switch_screen(MainScreen())
+
+    @on(Button.Pressed, "#behsel-none")
+    def on_clear_automated_task(self) -> None:
+        if not self._scheduling:
+            return
+        self.app.lampyr.config.set("lampyr.automated_task.task", None)
+        self.app.notify("Automated task cleared.", severity="information", timeout=5)
+        self.on_return_to_main()
 
     @on(Button.Pressed, ".behavior-btn")
     def on_behavior(self, event: Button.Pressed) -> None:
         behavior_name = str(event.button.label)
+        if self._automation:
+            if self._on_task_selected is not None:
+                self._on_task_selected(behavior_name)
+            elif self._scheduling:
+                self.app.push_screen(ScheduleTimeScreen(behavior_name))
+            else:
+                self.app.start_automation_run(behavior_name)
+            return
         self.app.push_screen(TaskParamScreen(self._mouseid, behavior_name))
+
+
+# ---------------------------------------------------------------------------
+# ScheduleTimeScreen — configure an automated task's local time window
+# ---------------------------------------------------------------------------
+
+
+class ScheduleTimeScreen(Screen):
+
+    def __init__(self, task: str):
+        super().__init__()
+        self._task_class_name = task
+        self._start_time: str | None = None
+        self._end_time: str | None = None
+        self._config_loaded = False
+
+    def _configured_time(self, key: str) -> str | None:
+        value = self.app.lampyr.config.get(key)
+        if value is None or value == "":
+            return None
+        return str(value)
+
+    @staticmethod
+    def _time_button_label(label: str, value: str | None) -> str:
+        return f"{label}  [ {value if value is not None else 'UNSET'} ]"
+
+    def compose(self) -> ComposeResult:
+        if not self._config_loaded:
+            self._start_time = self._configured_time(
+                "lampyr.automated_task.start_time"
+            )
+            self._end_time = self._configured_time(
+                "lampyr.automated_task.end_time"
+            )
+            self._config_loaded = True
+
+        yield Label("Schedule Automated Task", id="schedule-header")
+        yield Label(f"Task: {self._task_class_name}", id="schedule-task")
+        yield Label("Set local times (24-hour HH:MM):", id="schedule-help")
+        yield Button(
+            self._time_button_label("START", self._start_time),
+            id="schedule-start",
+            classes="schedule-time-btn",
+        )
+        yield Button(
+            self._time_button_label("END", self._end_time),
+            id="schedule-end",
+            classes="schedule-time-btn",
+        )
+        with Container(id="schedule-actions"):
+            yield Button("✓  SAVE", id="schedule-save", variant="success")
+            yield Button("◀  BACK", id="schedule-back")
+
+    @on(Button.Pressed, ".schedule-time-btn")
+    def on_time_button(self, event: Button.Pressed) -> None:
+        is_start = event.button.id == "schedule-start"
+        value = self._start_time if is_start else self._end_time
+        label = "start" if is_start else "end"
+        self.app.push_screen(
+            NumpadModal(
+                f"Set {label} time (HH:MM):",
+                mode="time",
+                initial_value=value or "",
+            ),
+            lambda new_value, start=is_start: self._on_time_set(start, new_value),
+        )
+
+    def _on_time_set(self, is_start: bool, value: str | None) -> None:
+        if not _is_valid_local_time(value):
+            return
+        if is_start:
+            self._start_time = value
+            button_id, label = "schedule-start", "START"
+        else:
+            self._end_time = value
+            button_id, label = "schedule-end", "END"
+        self.query_one(f"#{button_id}", Button).label = self._time_button_label(
+            label, value
+        )
+
+    @on(Button.Pressed, "#schedule-save")
+    def on_save(self) -> None:
+        if not _is_valid_local_time(self._start_time) or not _is_valid_local_time(
+            self._end_time
+        ):
+            self.app.notify(
+                "Set valid start and end times in HH:MM format before saving.",
+                severity="error",
+                timeout=5,
+            )
+            return
+
+        config = self.app.lampyr.config
+        config.set(
+            "lampyr.automated_task",
+            {
+                "task": self._task_class_name,
+                "start_time": self._start_time,
+                "end_time": self._end_time,
+                "last_run_window": None,
+            },
+        )
+
+        for screen in reversed(self.app.screen_stack):
+            if isinstance(screen, MainScreen):
+                screen.pop_until_active()
+                break
+        else:
+            self.app.switch_screen(MainScreen())
+        self.app.notify(
+            f"Automated task scheduled: {self._task_class_name} ({self._start_time}–{self._end_time}).",
+            severity="information",
+            timeout=5,
+        )
+
+    @on(Button.Pressed, "#schedule-back")
+    def on_back(self) -> None:
+        self.app.pop_screen()
 
 
 # ---------------------------------------------------------------------------
@@ -433,6 +692,14 @@ class RunScreen(Screen):
     def on_log(self, event: LogOutput) -> None:
         self.query_one("#run-output", RichLog).write(Text.from_ansi(_shorten_segment_slug(event.text)))
 
+    def _load_mouse(self) -> None:
+        """Load the mouse that will receive this session."""
+        self.app.lampyr.mousemanager.load(self._mouseid)
+
+    def _prepare_rig(self) -> None:
+        """Use the configured rig by default; scheduled runs override this hook."""
+        pass
+
     def _run(self) -> None:
         import traceback as _tb
 
@@ -442,20 +709,20 @@ class RunScreen(Screen):
 
         error = False
         try:
+            self._prepare_rig()
             out(f"Loading mouse {self._mouseid}...")
-            self.app.lampyr.mousemanager.load(self._mouseid)
+            self._load_mouse()
 
             # Describe rig start failures explicitly — actions.Abort has no message
             out("Checking rig configuration...")
-            configured = self.app.lampyr.config.get("rig.configured")
-            calibrated = self.app.lampyr.config.get("rig.calibrated")
-            if not configured or configured < 1:
+            rig_cls = self.app.lampyr.rigmanager.rig_cls
+            if not rig_cls.is_configured(self.app.lampyr.config):
                 out("\x1b[1;31mERROR: Rig is not configured.\x1b[0m")
-                out("\x1b[33mRun 'lampyr rig configure' or use developer mode.\x1b[0m")
+                out("\x1b[33mRun 'lampyr rig configure'.\x1b[0m")
                 error = True
                 return
-            if calibrated < time.time() - (5 * 24 * 60 * 60):
-                out("\x1b[1;31mERROR: Rig calibration has expired.\x1b[0m")
+            if not rig_cls.is_calibrated(self.app.lampyr.config):
+                out("\x1b[1;31mERROR: Rig is not calibrated.\x1b[0m")
                 out("\x1b[33mTap CALIBRATE on the main screen.\x1b[0m")
                 error = True
                 return
@@ -527,16 +794,76 @@ class RunScreen(Screen):
             if self._animal_timer is not None:
                 self._animal_timer.cancel()
                 self._animal_timer = None
-            for screen in reversed(self.app.screen_stack):
-                if isinstance(screen, MainScreen):
-                    screen.pop_until_active()
-                    break
-            else:
-                self.app.pop_screen()
+            self.app._return_to_main()
+
+
+class ScheduledRunScreen(RunScreen):
+    """Run scheduled or immediate automation with a hardware-free manager."""
+
+    AUTOMATION = "AUTOMATION"
+
+    def __init__(self, task_class_name: str, session_params: dict = None):
+        super().__init__(
+            self.AUTOMATION,
+            task_class_name,
+            session_params=session_params,
+        )
+        self._previous_rigmanager: RigManager | None = None
+        self._automation_rigmanager: RigManager | None = None
+
+    def _prepare_rig(self) -> None:
+        """Install an AutomationRig manager without persisting a rig selection."""
+        lampyr = self.app.lampyr
+        previous = lampyr.rigmanager
+        if previous.connected:
+            raise RuntimeError('Cannot start automation while another rig is connected')
+        manager = RigManager(lampyr)
+        manager.rig_cls = AutomationRig
+        self._previous_rigmanager = previous
+        self._automation_rigmanager = manager
+        # A startup failure must not save a previous behavioral session against
+        # the AUTOMATION context. Previous runs have already been closed/saved.
+        lampyr.session = None
+        lampyr.rigmanager = manager
+        self.post_message(RunScreen.LogOutput(
+            'Using hardware-free AutomationRig; saved rig selection is unchanged.'))
+
+    def _load_mouse(self) -> None:
+        """Create the AUTOMATION mouse if necessary, then make it active."""
+        mousemanager = self.app.lampyr.mousemanager
+        if not mousemanager.exists(self.AUTOMATION):
+            mousemanager.create(self.AUTOMATION)
+        # create() sets the active mouse, but always load explicitly too: a
+        # real mouse loaded before this screen must never receive this session.
+        mousemanager.load(self.AUTOMATION)
+
+    @on(RunScreen.RunDone)
+    def on_done(self, event: RunScreen.RunDone) -> None:
+        """Save/close automation, restore the configured manager, and return."""
+        # Do not also invoke RunScreen.on_done: no manual-run timer or second save.
+        event.prevent_default()
+        lampyr = self.app.lampyr
+        try:
+            if (self._automation_rigmanager is not None
+                    and lampyr.rigmanager is self._automation_rigmanager):
+                lampyr.close()
+        except Exception as error:
+            self.app.notify(
+                f'Automation cleanup/save failed: {error}', severity='error', timeout=20)
+        finally:
+            if self._previous_rigmanager is not None:
+                lampyr.rigmanager = self._previous_rigmanager
+            self._previous_rigmanager = None
+            self._automation_rigmanager = None
+            # Aborts before Lampyr.run() starts must not taint the next manual run.
+            lampyr._user_aborted = False
+        if event.error:
+            self.app.notify('Automation run ended with an error.', severity='error', timeout=10)
+        self.app._return_to_main()
 
 
 # ---------------------------------------------------------------------------
-# MainScreen — three large touch buttons
+# MainScreen — large touch buttons
 # ---------------------------------------------------------------------------
 
 class MainScreen(Screen):
@@ -548,6 +875,9 @@ class MainScreen(Screen):
             yield Button("RUN",       id="btn-run",       classes="main-btn")
             yield Button("ADVANCED",  id="btn-advanced",  classes="main-btn")
             yield Button("CALIBRATE", id="btn-calibrate", classes="main-btn")
+            if self.app.lampyr.config.get("lampyr.enable_automated_tasks"):
+                yield Button("SETUP TIMED AUTOMATION", id="btn-automated-task", classes="main-btn")
+                yield Button("RUN AUTOMATION", id="btn-run-automation", classes="main-btn")
             yield Button("✕  QUIT",   id="btn-quit",      classes="main-btn")
 
     # ── RUN ──────────────────────────────────────────────────────────────
@@ -592,6 +922,26 @@ class MainScreen(Screen):
             return
         self.app.push_screen(BehaviorSelectScreen(mouseid))
 
+    # ── AUTOMATED TASK ───────────────────────────────────────────────────
+
+    @on(Button.Pressed, "#btn-automated-task")
+    def on_automated_task(self) -> None:
+        self.app.push_screen(
+            BehaviorSelectScreen(
+                scheduling=True,
+                on_task_selected=self._on_automated_task_selected,
+            )
+        )
+
+    def _on_automated_task_selected(self, behavior_name: str) -> None:
+        """Open time configuration without persisting an incomplete schedule."""
+        self.app.push_screen(ScheduleTimeScreen(behavior_name))
+
+    @on(Button.Pressed, "#btn-run-automation")
+    def on_run_automation(self) -> None:
+        """Select an automation to run immediately without editing its schedule."""
+        self.app.push_screen(BehaviorSelectScreen(automation=True))
+
     # ── CALIBRATE ────────────────────────────────────────────────────────
 
     @on(Button.Pressed, "#btn-calibrate")
@@ -613,7 +963,7 @@ class LampyrApp(App):
     """Lampyr TUI — launched via `lampyr go`."""
 
     CSS_PATH = impres.files("lampyr").joinpath(
-        "interfaces/textual_tui/app.tcss"
+        "ui/textual_tui/app.tcss"
     )
 
     def __init__(self):
@@ -642,6 +992,56 @@ class LampyrApp(App):
         ):
             mgr._output_func = func
 
+    def _return_to_main(self) -> None:
+        """Return to the existing MainScreen and refresh the heartbeat."""
+        for screen in reversed(self.screen_stack):
+            if isinstance(screen, MainScreen):
+                screen.pop_until_active()
+                self._heartbeat()
+                return
+        self.switch_screen(MainScreen())
+        self._heartbeat()
+
+    def start_scheduled_run(self) -> bool:
+        """Launch the configured automation without changing its schedule marker."""
+        if not isinstance(self.screen, MainScreen):
+            return False
+        return self.start_automation_run(self.lampyr.config.get("lampyr.automated_task.task"))
+
+    def start_automation_run(self, task_class_name: str) -> bool:
+        """Launch selected automation without writing scheduling configuration."""
+        selecting_automation = (
+            isinstance(self.screen, BehaviorSelectScreen)
+            and self.screen._automation and not self.screen._scheduling
+        )
+        if (not isinstance(self.screen, MainScreen) and not selecting_automation) or any(
+                isinstance(screen, (RunScreen, CalibrationScreen, CalibrationConfirmScreen))
+                for screen in self.screen_stack):
+            return False
+        if self.lampyr.rigmanager.connected:
+            self.notify(
+                'Cannot start automation while a rig is connected.',
+                severity='error', timeout=10)
+            return False
+        task_class = None
+        if isinstance(task_class_name, str):
+            task_class = getattr(self.lampyr, "behaviors", {}).get(task_class_name)
+        if not (
+            isinstance(task_class, type)
+            and issubclass(task_class, AutomationSegment)
+            and task_class is not AutomationSegment
+            and not inspect.isabstract(task_class)
+        ):
+            if task_class_name:
+                self.notify(
+                    f"Automation is not a valid segment: {task_class_name}",
+                    severity="error",
+                    timeout=5,
+                )
+            return False
+        self.push_screen(ScheduledRunScreen(task_class_name))
+        return True
+
     def _show_numpad(self, prompt: str) -> None:
         """Push the numpad modal and route its result back to the bridge."""
         calibration = isinstance(self.screen, CalibrationScreen)
@@ -664,27 +1064,68 @@ class LampyrApp(App):
         self.set_interval(1200, self._heartbeat) #every 20 minutes
 
     def _heartbeat(self) -> None:
-        """Push CalibrationConfirmScreen whenever calibration has expired.
+        """Maintain calibration/heartbeat state and launch due scheduled work."""
+        rig_cls = self.lampyr.rigmanager.rig_cls
+        configured = rig_cls.is_configured(self.lampyr.config)
+        expired = not rig_cls.is_calibrated(self.lampyr.config)
 
-        Scans the full screen stack so that a NumpadModal sitting on top of a
-        CalibrationScreen, or an already-open confirm screen, does not trigger
-        a second push.
-        """
-        expired = self.lampyr.config.get("rig.calibrated") < time.time() - (5*24*60*60)
-        already_active = any(
+        calibration_active = any(
             isinstance(s, (CalibrationScreen, CalibrationConfirmScreen))
             for s in self.screen_stack
         )
         session_running = any(isinstance(s, RunScreen) for s in self.screen_stack)
-        if expired and not already_active and not session_running:
+        calibration_pushed = False
+        if expired and not calibration_active and not session_running:
             self.push_screen(CalibrationConfirmScreen())
+            calibration_active = True
+            calibration_pushed = True
+
+        # Keep the existing heartbeat touch behavior: calibration screens do
+        # not suppress it, but an active run does.
         if not session_running:
             try:
                 self.lampyr.datamanager.heartbeat_filetouch()
             except Exception as e:
                 self.notify(
                     f"Heartbeat file touch failed.\n{type(e).__name__}: {e}",
-                    severity="error", timeout=20*60)
+                    severity="error", timeout=20 * 60)
+
+        # Calibration always wins, including a confirm screen pushed above.
+        if calibration_active or calibration_pushed or session_running or not configured:
+            return
+        if not isinstance(self.screen, MainScreen):
+            return
+
+        try:
+            if self.lampyr.config.get("lampyr.enable_automated_tasks") is not True:
+                return
+            task_name = self.lampyr.config.get("lampyr.automated_task.task")
+            start_time = self.lampyr.config.get("lampyr.automated_task.start_time")
+            end_time = self.lampyr.config.get("lampyr.automated_task.end_time")
+            window = _active_scheduled_window(start_time, end_time)
+            task_class = getattr(self.lampyr, "behaviors", {}).get(task_name)
+            if window is None or not (
+                isinstance(task_name, str)
+                and isinstance(task_class, type)
+                and issubclass(task_class, AutomationSegment)
+                and task_class is not AutomationSegment
+                and not inspect.isabstract(task_class)
+            ):
+                return
+            if window == self.lampyr.config.get(
+                "lampyr.automated_task.last_run_window"
+            ):
+                return
+
+            # This is an attempt marker, not a completion marker.  Persist it
+            # before pushing the run screen so a failed launch cannot refire.
+            self.lampyr.config.set(
+                "lampyr.automated_task.last_run_window", window
+            )
+            self.start_scheduled_run()
+        except (KeyError, TypeError, ValueError):
+            # Malformed or incomplete scheduling configuration is inert.
+            return
 
 
 if __name__ == "__main__":

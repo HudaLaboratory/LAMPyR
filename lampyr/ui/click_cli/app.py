@@ -8,13 +8,14 @@ Created on Wed May 14 15:02:02 2025
 import click
 import time
 import os
+import subprocess
+import sys
 import numpy as np
 from lampyr import config, Lampyr
 from lampyr.version import __version__
 from lampyr.segments import Task, Trial, Stage, Paradigm
-from lampyr.behaviors import bandit
-from lampyr.behaviors import test
-from lampyr.rigs.rigcontrol import ArduinoBanditRig_0, SerialMonitor
+from lampyr.segments.builtin import bandit
+from lampyr.segments.builtin import test
 from lampyr import actions
 
 @click.group()
@@ -22,29 +23,141 @@ from lampyr import actions
 def cli(ctx):
     ctx.obj = Lampyr()
     if (ctx.obj.config.get('lampyr.configured') is False
-        and ctx.invoked_subcommand != 'configure'):
+        and ctx.invoked_subcommand not in ('configure', 'open-config')):
         raise click.UsageError('Lampyr is not configured. Run "lampyr configure"')
     @ctx.call_on_close
     def cleanup():
         ctx.obj.close()
 
-@cli.command()
-@click.pass_obj
-def configure(lampyr : Lampyr):
+def _prompt_yes_no(text, default=None):
+    """Prompt for a yes/no value and return it as a boolean."""
+    kwargs = {'type': click.Choice(['y', 'n'], case_sensitive=False)}
+    if default is not None:
+        kwargs['default'] = 'y' if default else 'n'
+    return click.prompt(text, **kwargs).lower() == 'y'
+
+
+def _initial_configuration(lampyr):
+    """Run the one-time Lampyr configuration questionnaire."""
     actions.printtitle('CONFIGURE LAMPYR')
     mouse_fp = click.prompt('Session/Mouse Data Path:')
-    sl = click.prompt('Enable save/load failsafe(y/n)?\n') == 'y'
-    mback = click.prompt('Enable local mouse file backup (y/n)?\n') == 'y'
-    if click.prompt('Would you like to enable plugins (y/n)?\n') == 'y':
+    sl = _prompt_yes_no('Enable save/load failsafe(y/n)?\n')
+    mback = _prompt_yes_no('Enable local mouse file backup (y/n)?\n')
+    if _prompt_yes_no('Would you like to enable plugins (y/n)?\n'):
         plugin_fp = click.prompt('Plugin Folder Path:')
     else:
         plugin_fp = None
+    automated = _prompt_yes_no('Enable automated tasks (y/n)?\n')
+
     lampyr.config.set('lampyr.mice_directory', mouse_fp)
     lampyr.config.set('lampyr.plugin_folder', plugin_fp)
-    lampyr.config.set('lampyr.enable_saveload_failsafe', mouse_fp)
-    lampyr.config.set('lampyr.enable_local_mouse_backups', mouse_fp)
+    lampyr.config.set('lampyr.enable_saveload_failsafe', sl)
+    lampyr.config.set('lampyr.enable_local_mouse_backups', mback)
+    lampyr.config.set('lampyr.enable_automated_tasks', automated)
     lampyr.config.set('lampyr.configured', True)
     click.echo('You have successfully configured your lampyr software')
+
+
+def _repair_legacy_boolean_settings(settings):
+    """Restore legacy path values in the two boolean CLI settings."""
+    for setting in ('enable_saveload_failsafe', 'enable_local_mouse_backups'):
+        key = f'lampyr.{setting}'
+        value = settings.get(key)
+        if not isinstance(value, bool):
+            default = config.Config.DEFAULT_CONFIG['lampyr'][setting]
+            settings.set(key, default)
+
+
+def _configuration_menu(lampyr):
+    """Allow an already-configured Lampyr to change one setting at a time."""
+    settings = lampyr.config
+    _repair_legacy_boolean_settings(settings)
+    while True:
+        click.echo('\nLampyr configuration settings:')
+        click.echo(f"1. Session/Mouse Data Path [{settings.get('lampyr.mice_directory')}]")
+        click.echo(f"2. Save/load failsafe [{settings.get('lampyr.enable_saveload_failsafe')}]")
+        click.echo(f"3. Local mouse file backup [{settings.get('lampyr.enable_local_mouse_backups')}]")
+        click.echo(f"4. Plugins [{settings.get('lampyr.plugin_folder') or 'disabled'}]")
+        click.echo(f"5. Automated tasks [{settings.get('lampyr.enable_automated_tasks')}]")
+        choice = click.prompt(
+            'Select a setting to change (q to exit)',
+            type=click.Choice(['1', '2', '3', '4', '5', 'q'],
+                              case_sensitive=False),
+        ).lower()
+
+        if choice == 'q':
+            click.echo('Configuration menu closed.')
+            return
+        if choice == '1':
+            settings.set('lampyr.mice_directory', click.prompt(
+                'Session/Mouse Data Path',
+                default=settings.get('lampyr.mice_directory'),
+            ))
+        elif choice == '2':
+            settings.set('lampyr.enable_saveload_failsafe', _prompt_yes_no(
+                'Enable save/load failsafe (y/n)?',
+                bool(settings.get('lampyr.enable_saveload_failsafe')),
+            ))
+        elif choice == '3':
+            settings.set('lampyr.enable_local_mouse_backups', _prompt_yes_no(
+                'Enable local mouse file backup (y/n)?',
+                bool(settings.get('lampyr.enable_local_mouse_backups')),
+            ))
+        elif choice == '4':
+            enabled = _prompt_yes_no(
+                'Would you like to enable plugins (y/n)?',
+                settings.get('lampyr.plugin_folder') is not None,
+            )
+            plugin_fp = click.prompt(
+                'Plugin Folder Path',
+                default=settings.get('lampyr.plugin_folder') or '',
+            ) if enabled else None
+            settings.set('lampyr.plugin_folder', plugin_fp)
+        elif choice == '5':
+            settings.set('lampyr.enable_automated_tasks', _prompt_yes_no(
+                'Enable automated tasks (y/n)?',
+                bool(settings.get('lampyr.enable_automated_tasks')),
+            ))
+
+
+@cli.command()
+@click.pass_obj
+def configure(lampyr : Lampyr):
+    if lampyr.config.get('lampyr.configured') is False:
+        _initial_configuration(lampyr)
+    else:
+        _configuration_menu(lampyr)
+
+
+def _open_folder_in_file_explorer(path):
+    """Open a directory in the platform's default file explorer."""
+    path = os.fspath(path)
+    if sys.platform == 'win32':
+        os.startfile(path)
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', path])
+    elif sys.platform.startswith('linux'):
+        subprocess.Popen(['xdg-open', path])
+    else:
+        raise click.ClickException(
+            f'Opening folders is not supported on this platform: {sys.platform}'
+        )
+
+
+@cli.command('open-config')
+@click.pass_obj
+def open_config(lampyr : Lampyr):
+    """Open the LAMPyR configuration folder in the file explorer."""
+    folder = lampyr.config._APP_DATA_DIR
+    try:
+        if not os.path.isdir(folder):
+            raise click.ClickException(f'Configuration folder does not exist: {folder}')
+        _open_folder_in_file_explorer(folder)
+    except OSError as error:
+        raise click.ClickException(
+            f'Could not open configuration folder {folder}: {error}'
+        ) from error
+    click.echo(f'Opened configuration folder: {folder}')
 
 def _origin(cls):
     """Return a short label for where a behaviour class was defined."""
@@ -83,18 +196,6 @@ def reset(lampyr):
 
 @cli.command()
 @click.pass_obj
-def developer(lampyr):
-    passw = click.prompt("Input Password")
-    if passw != 'photuris':
-        click.echo('Denied')
-    else:
-        lampyr.config.set('rig.calibrated', 100000000000)
-        lampyr.config.set('rig.name', 'Photuris')
-        lampyr.config.set('rig.configured', True)
-        click.echo("Configuration set to developer mode.")
-    
-@cli.command()
-@click.pass_obj
 def info(lampyr):
     actions.printtitle(f'LAMPYR BEHAVIOR SOFTWARE v{__version__}')
     actions.printheader('CONFIG')
@@ -116,6 +217,16 @@ def rig_info(lampyr):
 @click.pass_obj
 def configure(lampyr):
     actions.configure_rig(lampyr)
+
+@rig.command(name = 'select')
+@click.pass_obj
+def rig_select(lampyr):
+    actions.select_rig(lampyr)
+
+@rig.command(name = 'rename')
+@click.pass_obj
+def rig_rename(lampyr):
+    actions.rename_rig(lampyr)
         
 @rig.command()
 @click.pass_obj
@@ -716,7 +827,8 @@ def _start_touch_mouse_bridge():
     default=False,
     help='Disable the Windows touchscreen click overlay bridge.',
 )
-def go(notouchoverlay):
+@click.pass_obj
+def go(lampyr: Lampyr, notouchoverlay):
     """Launch the Lampyr TUI."""
     import sys
     if sys.platform == "win32":
@@ -741,6 +853,11 @@ def go(notouchoverlay):
         # Touch-to-mouse bridge
         if not notouchoverlay:
             _start_touch_mouse_bridge()
-    from lampyr.interfaces.textual_tui.app import LampyrApp
-    LampyrApp().run()
+    from lampyr.ui.textual_tui.app import LampyrApp
+
+    app = LampyrApp()
+    # Use the registry built by the CLI instance so the TUI sees exactly the
+    # same plugin behaviors as `lampyr list`.
+    app.lampyr.behaviors = lampyr.behaviors.copy()
+    app.run()
     sys.exit(0)

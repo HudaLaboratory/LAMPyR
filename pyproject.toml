@@ -14,6 +14,7 @@ dependencies = [
     "pandas",
     "h5py",
     "requests",
+    "sounddevice"
 ]
 readme = ""
 requires-python = ">=3.10"
@@ -27,7 +28,7 @@ video = [
 Homepage = "https://github.com/mxwllmadden"
 
 [project.scripts]
-lampyr = "lampyr.interfaces.click_cli.app:cli"
+lampyr = "lampyr.ui.click_cli.app:cli"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -35,4 +36,7 @@ include = ["lampyr", "lampyr.*"]
 
 [tool.setuptools.package-data]
 "lampyr" = ["**/*.tcss", "**/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 

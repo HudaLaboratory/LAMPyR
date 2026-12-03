@@ -6,7 +6,7 @@ LAMPyR's GUI is a Textual terminal user interface launched by:
 lampyr go
 ```
 
-The GUI is implemented in `lampyr/interfaces/textual_tui/app.py`. It is designed for touch-first operation on rig computers while still supporting mouse/keyboard interaction.
+The GUI is implemented in `lampyr/ui/textual_tui/app.py`. It is designed for touch-first operation on rig computers while still supporting mouse/keyboard interaction.
 
 ## Startup behavior
 
@@ -32,14 +32,16 @@ Use `--notouchoverlay` if the transparent Windows touch bridge interferes with l
 
 ## Main screen
 
-The main screen shows the configured rig name as ASCII art and four large buttons:
+The main screen shows the configured rig name as ASCII art and these buttons:
 
 1. `RUN`
 2. `ADVANCED`
 3. `CALIBRATE`
-4. `QUIT`
+4. `SETUP TIMED AUTOMATION` when automated tasks are enabled
+5. `RUN AUTOMATION` when automated tasks are enabled
+6. `QUIT`
 
-The rig name comes from `config['rig.name']`. If no rig name is configured, the title falls back to `Lampyr`.
+The rig name comes from `config['rig.name']`. If no rig name is configured, the title falls back to `Lampyr`. Automated tasks can be enabled during initial `lampyr configure` setup or later through setting 5 in the configuration menu.
 
 ## RUN workflow: normal mouse/paradigm run
 
@@ -103,6 +105,30 @@ Tap a parameter to open the integer numpad. Enter a value and confirm. Entering 
 
 When `RUN` is tapped, these values are passed as keyword arguments to `Lampyr.run()` and become `Session` stop conditions.
 
+## Automated task workflow
+
+When automated tasks are enabled, tap `SETUP TIMED AUTOMATION` to configure the rig's single recurring schedule.
+
+1. Select a concrete `AutomationSegment` subclass. No mouse ID is requested.
+2. Set the start and end of the daily local-time window using strict 24-hour `HH:MM` values.
+3. Tap `SAVE` to persist the complete schedule and reset its previous run marker.
+
+The selector's `None` button clears the configured task. It appears only in scheduling mode. `RETURN TO MAIN` exits without selecting a task, while `BACK` on the time screen returns to task selection without saving.
+
+Both ordinary ranges such as `09:00`–`10:00` and overnight ranges such as `22:00`–`02:00` are supported. An overnight window is associated with the date on which it starts.
+
+Automation subclasses and their jobs must be imported before `Lampyr` builds its behavior registry, normally through the configured plugin folder. The top-level `run_automation.py` example is not automatically imported by `lampyr go`.
+
+The schedule launches at most one automation pass per logical daily window. Job completion/version and daily/interval rules determine which jobs are eligible within that pass; a job's recurrence interval does not independently relaunch the TUI run. The window end currently limits launch eligibility only—it does not stop an ongoing analysis or reservation retry wait.
+
+## RUN AUTOMATION workflow: run immediately
+
+Tap `RUN AUTOMATION`, directly below `SETUP TIMED AUTOMATION`, to open **Select Automation to Run Now**. Select an imported concrete `AutomationSegment` subclass (for example, `TestAutomation`) to start it immediately. No mouse ID, time window, or task-parameter screen is requested. The `None`/clear-schedule option is not shown in this selector.
+
+Immediate launches reuse the hardware-free automation run screen, `AUTOMATION` sentinel mouse, logging, `ABORT`, output publication, and manager-restoration behavior. They do not edit the configured task/times or the schedule's `last_run_window` marker, and can run outside the scheduled window. Active runs/calibration and an already connected rig still block launch.
+
+Job completion/version and daily/interval rules remain in effect: this is **run now**, not **force rerun completed jobs**. On return, the normal heartbeat still runs and may independently launch a due scheduled pass whose window has not yet been attempted.
+
 ## Run screen
 
 The run screen is a black log-output screen with one large action button.
@@ -115,17 +141,14 @@ ABORT
 
 The run thread performs the following steps:
 
-1. Load the mouse.
-2. Check rig configuration.
-3. Check calibration age.
-4. Connect to the rig.
-5. Start the selected behavior/paradigm.
+1. Select the run's rig manager: the configured manager for manual runs, or a temporary hardware-free manager for scheduled automation.
+2. Load the mouse.
+3. Check the selected rig class's configuration and calibration requirements.
+4. Connect to that rig.
+5. Start the selected behavior/paradigm or automation segment.
 6. Stream log output to the screen.
 
-The rig checks mirror the CLI run checks:
-
-- `rig.configured` must be truthy.
-- `rig.calibrated` must be newer than five days.
+The rig checks use `rig_cls.is_configured(config)` and `rig_cls.is_calibrated(config)`, mirroring the CLI's class-specific readiness checks. For `BanditRig`, calibration includes the five-day freshness requirement. `AutomationRig` has no physical configuration/calibration requirements.
 
 If either check fails, the run screen reports the error and does not start a session.
 
@@ -138,7 +161,17 @@ After a session ends, the action button changes to a return button:
 - `RETURN TO MAIN` for a clean finish.
 - `RETURN (session ended with error)` for an error finish.
 
-Returning cancels the post-session animal-left timer.
+Returning cancels the post-session animal-left timer. Returning from a manual run also invokes the heartbeat immediately.
+
+### Automation run screen (scheduled and immediate)
+
+A due scheduled segment or a `RUN AUTOMATION` selection opens the shared automation run screen, reusing the normal session log and `ABORT` control. It creates the `AUTOMATION` mouse if necessary and explicitly loads it before every scheduled run, ensuring a previously loaded real mouse cannot receive the automated session.
+
+Before loading that sentinel mouse, the screen installs a temporary `RigManager` selecting `AutomationRig`. It refuses to start if another rig is already connected, and clears the previous session reference so an early startup failure cannot save a prior behavioral session in the automation context. The saved `rig.rig_type`, physical rig configuration, and original manager are not modified.
+
+On completion or abort, the screen closes/saves the automation run and restores the original rig manager before returning to the main screen or invoking its heartbeat. Cleanup/save failures are surfaced as GUI error notifications. Startup errors also produce an error notification. The inherited manual-run completion handler is suppressed, avoiding a second close and the animal-left timer.
+
+Scheduled and immediate automation runs automatically return to the main menu after success, abort, or error. Existing heartbeat calibration priority is unchanged: physical-rig calibration can still delay the scheduled launch. Once launched, the run's own readiness checks and connection use only `AutomationRig`.
 
 ### Post-session animal-left alert
 
@@ -165,9 +198,22 @@ lampyr rig calibrate
 
 It updates the stored sipper calibration and calibration timestamp on success.
 
-## Automatic calibration reminder
+## Heartbeat, calibration, and automated execution
 
-The app heartbeat checks calibration age. If calibration is older than five days and no calibration/run screen is active, the GUI automatically pushes the calibration confirmation screen.
+The heartbeat runs at startup, every 20 minutes, and whenever a manual or scheduled run returns to the main menu.
+
+Calibration has priority. If calibration is older than five days and no calibration/run screen is active, the heartbeat pushes the calibration confirmation screen and does not launch automated work.
+
+When calibration is current, the heartbeat launches the configured automated task only when:
+
+- automated tasks are enabled;
+- the configured name resolves to a concrete imported `AutomationSegment` subclass;
+- both configured times are valid;
+- local system time is inside the configured range;
+- the app is idle on the main screen; and
+- the logical daily window has not already been attempted.
+
+The window identifier is persisted immediately before launch. Consequently, a task is attempted at most once per window even if startup fails. Because periodic checks are 20 minutes apart, use a window wider than 20 minutes if it must be observed reliably.
 
 The heartbeat also touches `heartbeat.file` in the shared mice directory when no session is running. If that file operation fails, the GUI displays an error notification.
 
@@ -177,13 +223,15 @@ The GUI uses a touch-friendly numpad modal for:
 
 - mouse IDs;
 - integer session parameters;
-- floating-point calibration weights.
+- floating-point calibration weights; and
+- automated-task start and end times.
 
 Modes:
 
 - `id`: digits plus `-`; requires a non-empty string.
 - `int`: digits plus optional leading `-`; validates as an integer. A single `-` is used in the task parameter screen to clear a parameter.
 - `float`: digits plus decimal point; validates as a float.
+- `time`: digits plus `:`; requires a canonical 24-hour `HH:MM` value from `00:00` through `23:59`.
 
 All entries use a confirmation step before submission.
 

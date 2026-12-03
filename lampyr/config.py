@@ -7,6 +7,8 @@ Created on Mon Aug 25 19:47:06 2025
 from lampyr.version import __version__
 
 import os, json, time
+import socket
+import tempfile
 from copy import deepcopy
 
 class ConfigFile:
@@ -17,7 +19,7 @@ class ConfigFile:
     so that new keys are always available while user-set values are preserved.
     """
 
-    def __init__(self, default_config : dict, fp : str):
+    def __init__(self, default_config : dict, fp : str, sync : bool = True):
         """
         Load configuration from disk, filling missing keys from ``default_config``.
 
@@ -27,11 +29,16 @@ class ConfigFile:
             Nested dict of default values.  Any key absent from the on-disk
             file is supplied from here.
         fp : str
-            Path to the JSON file to load from and save to.  Created on the
-            first :meth:`save` call if it does not yet exist.
+            Path to the JSON file to load from and, when ``sync`` is True,
+            save to.  Created on the first :meth:`save` call if it does not
+            yet exist.
+        sync : bool, optional
+            When False, the file at ``fp`` is still read on load but
+            :meth:`save` becomes a no-op, keeping changes in memory only.
         """
         self._default = deepcopy(default_config)
         self._syncfp = fp
+        self._sync = sync
         self._load()
 
     def _load(self):
@@ -108,7 +115,7 @@ class ConfigFile:
         ----------
         key_path : str
             Dot-separated path into the config dict
-            (e.g. ``'rig.calibrated'``).
+            (e.g. ``'rig.name'``).
         value : object
             Value to store at ``key_path``.
 
@@ -124,15 +131,53 @@ class ConfigFile:
                 current = current[key]
             else:
                 raise KeyError(f"Key path not found: {key_path}")
-        current[keys[-1]] = value
-        self.save()
+        final_key = keys[-1]
+        key_existed = final_key in current
+        previous_value = deepcopy(current[final_key]) if key_existed else None
+        current[final_key] = value
+        try:
+            self.save()
+        except Exception:
+            if key_existed:
+                current[final_key] = previous_value
+            else:
+                current.pop(final_key, None)
+            raise
     
     def save(self):
         """
-        Persist the current configuration to the backing JSON file.
+        Atomically persist the current configuration to the backing JSON file.
+
+        The complete JSON document is written and flushed to a temporary file
+        in the destination directory before :func:`os.replace` swaps it into
+        place.  A failed write therefore leaves the previous configuration
+        file untouched.
         """
-        with open(self._syncfp, 'w') as file:
-            json.dump(self.to_dict(), file, indent = 2)
+        if not self._sync:
+            return
+        target_dir = os.path.dirname(os.path.abspath(self._syncfp))
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=target_dir,
+                prefix=f'.{os.path.basename(self._syncfp)}.',
+                suffix='.tmp',
+                delete=False,
+            ) as file:
+                temp_path = file.name
+                json.dump(self.to_dict(), file, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp_path, self._syncfp)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                try:
+                    os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
     
     def to_dict(self):
         """
@@ -165,32 +210,68 @@ class Config(ConfigFile):
             'mice_directory': 'N:/SHARED/Maxwell_Lampyr_MouseData',
             'plugin_folder': None,
             'enable_saveload_failsafe': True,
-            'enable_local_mouse_backups' : True
+            'enable_local_mouse_backups' : True,
+            'enable_automated_tasks': False,
+            'automated_task': {
+                'task': None,
+                'start_time': None,
+                'end_time': None,
+                'last_run_window': None
+            }
         },
         'rig': {
-            'name': None,
-            'rig_type' : 'BanditRig',
-            'rig_type_last_load' : None, #not implemented but will eventually force configuration
+            'name': socket.gethostname(),
+            'rig_type' : 'NullRig',
             'configuration' : {}, #implicit area for persistant rig data
-            'calibrated': 0, #To be removed
-            'configured': False, #To be removed
-            'sipper_calib': 10000 #To be removed
         },
         'notifications': {}
     }
 
-    def __init__(self):
+    def __init__(self, sync : bool = True):
         """
         Initialise the application config, creating AppData directory if needed.
 
         Also stamps the current Lampyr version into the config on every
         startup so that ``lampyr.version`` always reflects the installed
         package.
+
+        Parameters
+        ----------
+        sync : bool, optional
+            When False, the on-disk config is read for defaults but never
+            written to, so ``set`` calls stay in memory only.
         """
-        os.makedirs(self._APP_DATA_DIR, exist_ok=True)
-        super().__init__(self.DEFAULT_CONFIG, self._CONFIG_FILE_PATH)
+        if sync:
+            os.makedirs(self._APP_DATA_DIR, exist_ok=True)
+        super().__init__(self.DEFAULT_CONFIG, self._CONFIG_FILE_PATH, sync=sync)
         self.set('lampyr.version', __version__)
     
+    def readonly_copy(self):
+        """
+        Return a non-syncing Config with a snapshot of the current values.
+
+        The copy still exposes ``_APP_DATA_DIR`` (so it can drive a
+        DataHandler) but never writes to disk.
+        """
+        clone = Config(sync=False)
+        clone._config = deepcopy(self._config)
+        return clone
+    
+    @property
+    def rigconfig(self):
+        """
+        Alias for the nested ``rig.configuration`` dictionary.
+
+        Provides a handle for rig-specific persistent data without polluting
+        the top-level ``rig.*`` keys. Assigning to it replaces and persists
+        the whole dictionary.
+        """
+        return self._config['rig']['configuration']
+
+    @rigconfig.setter
+    def rigconfig(self, value):
+        self.set('rig.configuration', value)
+
     def load_extended_config(self, key, default = {}):
         """
         Load (or create) a secondary config file from the local AppData directory.

@@ -75,6 +75,17 @@ class RotaryTest(Trial):
         self.trigger_event('response')
         self.wait(5)
 
+@dataclass
+class SwapHandedness(Task):
+    def setup(self):
+        handedness = self.lampyr.config.rigconfig.get('handedness', 1)
+        self.log_notice(f'Handedness is now {-handedness}')
+        self.log_notice('1 = LEFT, -1 = RIGHT')
+        self.lampyr.config.rigconfig['handedness'] = -handedness
+        self.lampyr.config.save()
+    
+    def loop(self):
+        self.finish()
 
 @dataclass
 class RotaryTestTask(Task):
@@ -107,3 +118,4 @@ class LaserTest(Trial):
         self.log_notice('LASER OFF')
         self.rig.laser.stop()
         self.wait(2)
+        

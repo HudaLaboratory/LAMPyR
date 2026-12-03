@@ -23,9 +23,15 @@ def all_rig_definitions():
     return rigs
 
 class AbstractHardwareRig(ABC):
+    #: Required configuration values: field name -> spec.
+    CONFIGURATION = {}
+    #: Required calibration values: field name -> spec.
+    CALIBRATION = {}
+
     def __init__(self, *args, config = None, **kwargs):
         self.interfaces = {}
         self.components = {}
+        self.services = {}
         self.config = config or {} # this is expected to be the lampyr config object
         self.setup(*args, **kwargs)
     
@@ -33,20 +39,43 @@ class AbstractHardwareRig(ABC):
     def setup(self, *args, **kwargs):
         pass
     
+    def config_value(self, key, default=None):
+        """Read a value from this rig's ``rig.configuration`` dict."""
+        rigconfig = getattr(self.config, 'rigconfig', None)
+        if rigconfig is None:
+            return default
+        return rigconfig.get(key, default)
+    
+    @classmethod
+    def is_calibrated(cls, config):
+        """True when ``config`` holds every value in :attr:`CALIBRATION`."""
+        return cls._required_present(config, cls.CALIBRATION)
+
+    @classmethod
+    def is_configured(cls, config):
+        """True when ``config`` holds every value in :attr:`CONFIGURATION`."""
+        return cls._required_present(config, cls.CONFIGURATION)
+
+    @staticmethod
+    def _required_present(config, required):
+        rigconfig = getattr(config, 'rigconfig', None)
+        if rigconfig is None:
+            return not required
+        for field, spec in required.items():
+            value = rigconfig.get(field)
+            if value is None:
+                return False
+            choices = spec.get('choices')
+            if choices is not None and value not in choices:
+                return False
+        return True
+    
     @abstractmethod
-    def is_calibrated(self):
+    def calibrate(self, _input_func, _output_func):
         pass
     
     @abstractmethod
-    def is_configured(self):
-        pass
-    
-    @abstractmethod
-    def calibrate(self):
-        pass
-    
-    @abstractmethod
-    def configure(self):
+    def configure(self, _input_func, _output_func):
         pass
     
     def register_component(self, name, component_obj):
@@ -60,18 +89,30 @@ class AbstractHardwareRig(ABC):
             raise ValueError(f'Attempted to register {name} twice')
         self.interfaces[name] = interface_obj
     
+    def register_service(self, name, service_obj):
+        if hasattr(self, name):
+            raise ValueError('That name is already reserved')
+        setattr(self, name, service_obj)
+        self.services[name] = service_obj
+
     def start(self):
+        for service in self.services.values():
+            service.start()
         for interface in self.interfaces.values():
             interface.start()
     
     def stop(self):
         for component in self.components.values():
             component.stop()
+        for service in self.services.values():
+            service.stop()
         time.sleep(2)
         for interface in self.interfaces.values():
             interface.stop()
     
     def disconnect(self):
+        for service in self.services.values():
+            service.disconnect()
         for interface in self.interfaces.values():
             interface.disconnect()
     
@@ -80,6 +121,7 @@ class AbstractHardwareRig(ABC):
         accumulated_array_data = {}
         extended_data_files = []
         accumulated_json_data['RIG_TYPE'] = self.__class__.__name__
+        accumulated_json_data['RIG_NAME'] = self.config.get('rig.name')
         for interfacename, interface in self.interfaces.items():
             accumulated_json_data[interfacename] = interface.dump()
             accumulated_json_data[interfacename]['INTERFACE_TYPE'] = \
@@ -99,6 +141,28 @@ class AbstractHardwareRig(ABC):
                     accumulated_array_data[rtype] = interface.data.reports[reporttype]
                     accumulated_json_data[interfacename]['REPORTS'].append(rtype)
         return accumulated_json_data, accumulated_array_data, extended_data_files
+
+
+class NullRig(AbstractHardwareRig):
+    """A rig that does nothing and exposes no components or interfaces."""
+
+    def setup(self):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def disconnect(self):
+        pass
+
+    def calibrate(self, _input_func, _output_func):
+        return True
+
+    def configure(self, _input_func, _output_func):
+        return True
 
 
 class InterfaceData:
@@ -243,6 +307,30 @@ class AbstractInterface(ABC):
     def register_extendeddatafile(self, filepath, data_type):
         self.extendeddata.append({'fp' : filepath,
                                   'type' : data_type})
+
+class AbstractService(ABC):
+    """A rig-owned worker that manages state or threads but produces no data.
+
+    Services share the lifecycle of interfaces (start/stop/disconnect) but are
+    never serialized into session dumps. Subclasses override the lifecycle
+    methods they need; the defaults are no-ops.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.setup(*args, **kwargs)
+
+    @abstractmethod
+    def setup(self, *args, **kwargs):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def disconnect(self):
+        pass
 
 class Component(ABC):
     def __init__(self, *args, **kwargs):
