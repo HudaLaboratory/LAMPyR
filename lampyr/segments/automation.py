@@ -5,8 +5,15 @@ Created on Thu Oct 1 17:31:16 2026
 @author: mm4114
 """
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
 import math
+from pathlib import Path, PureWindowsPath
+import shutil
+import stat
+import tempfile
 import traceback
 from lampyr.primatives import Session
 from lampyr.segments.abstract import Segment
@@ -84,8 +91,9 @@ class AutomationSegment(Segment):
         completion is rechecked after acquiring each reservation. Arbitrary jobs
         are attempted once per pass with independent reservations by slug/class
         name and no completion tracking. Session jobs are filtered by recorded
-        version and share one lease and loaded source session for the whole
-        session. Colony jobs receive a separate Colony handle; arbitrary jobs
+        version and their is_valid_session() metadata check before reservation or
+        source loading; rejections are not recorded. Accepted jobs share one lease
+        and loaded source session for the whole session. Colony jobs receive a separate Colony handle; arbitrary jobs
         have no automatic analysis input. All jobs inherit the automation run's
         recording session through parent=self, not the historical source session.
         Source-session file access/decoding failures are logged and skipped,
@@ -172,8 +180,32 @@ class AutomationSegment(Segment):
             return
         tracker = self.rig.sessionjobtracker
         jobs = [(job.slug or job.__name__, job.version) for job in self._sessionjobs]
-        for mouse_id, session_id in tracker.candidate_sessions(jobs):
+        for mouse_id, session_id, metadata in tracker.candidate_session_metadata(jobs):
             if (mouse_id, session_id) in visited_sessions:
+                continue
+            pending = tracker.pending_jobs(jobs, session_id)
+            applicable_jobs = []
+            for job_class, identity in zip(self._sessionjobs, jobs):
+                if identity not in pending:
+                    continue
+                try:
+                    valid = job_class.is_valid_session(deepcopy(metadata))
+                    if not isinstance(valid, bool):
+                        raise TypeError('is_valid_session() must return True or False')
+                except Exception:
+                    self.log_error(
+                        f'Session validation failed for job {identity[0]} on '
+                        f'{mouse_id}/{session_id}; skipping this job for this pass.\n'
+                        f'{traceback.format_exc()}')
+                    continue
+                if valid:
+                    applicable_jobs.append((job_class, identity))
+                else:
+                    self.log_debug(
+                        f'Skipping job {identity[0]} for {mouse_id}/{session_id}: '
+                        f'session metadata rejected')
+            if not applicable_jobs:
+                visited_sessions.add((mouse_id, session_id))
                 continue
             try:
                 lease = reservations.acquire_session(session_id)
@@ -188,20 +220,31 @@ class AutomationSegment(Segment):
             try:
                 # Recheck after locking: another worker may have finished
                 # these jobs since candidate discovery.
-                pending = tracker.pending_jobs(jobs, session_id)
+                pending = tracker.pending_jobs(
+                    [identity for _, identity in applicable_jobs], session_id)
                 if not pending:
                     continue
                 if lease.lost:
                     raise RuntimeError("Automation job reservation was lost")
                 try:
-                    source_session = tracker.colony.sessions.load_session_from_id(
-                        session_id, mouse_id)
+                    source_session = tracker.colony.load_session(session_id, mouse_id)
                 except (OSError, ValueError) as error:
                     self.log_warning(
                         f'Skipping session {mouse_id}/{session_id}: '
                         f'unable to load source files ({type(error).__name__}: {error})')
                     continue
-                for job_class, identity in zip(self._sessionjobs, jobs):
+                if source_session is None:
+                    reason = 'colony loader returned no session'
+                    skipped = tracker.colony.skipped_sessions
+                    if (skipped and skipped[-1].get('mouseid') == mouse_id
+                            and skipped[-1].get('sessionid') == session_id):
+                        # Keep the diagnostic in the log, not retained traceback frames.
+                        reason = str(skipped.pop()['error'])
+                    self.log_warning(
+                        f'Skipping session {mouse_id}/{session_id}: '
+                        f'unable to load source files ({reason})')
+                    continue
+                for job_class, identity in applicable_jobs:
                     if lease.lost:
                         raise RuntimeError("Automation job reservation was lost")
                     if identity in pending:
@@ -224,7 +267,7 @@ class AutomationSegment(Segment):
         config = self.rig.config.readonly_copy()
         # Analysis initialization must not publish queued acquisition sessions.
         config.set('lampyr.enable_saveload_failsafe', False)
-        return Colony(config=config)
+        return Colony(config=config, keep='none', skip_bad_sessions=False)
 
     def classify_jobs(self):
         """Store job classes by scope, preserving order within each category."""
@@ -242,14 +285,122 @@ class AutomationSegment(Segment):
 
 @dataclass
 class Job(Segment):
-    """Base class for jobs.
+    """Base class for jobs, with managed outputs for colony/session scopes.
 
-    Persist any required analysis outputs before run() returns successfully:
-    automation then records completion while the reservation is still held.
-    The automation recording session itself is saved later during shutdown.
+    Write files into output_dir during execute(). run() removes previous results,
+    runs locally, then publishes through destination-side staging before returning.
+    Automation marks completion afterward; its recording session is saved later.
+    Arbitrary jobs retain the normal Segment lifecycle without managed outputs.
     """
     slug : str = None
     version : str = None
+    result_dir: str = field(default=None, init=False)
+    _output_dir: Path = field(default=None, init=False, repr=False)
+
+    @property
+    def output_dir(self):
+        """Local temporary Path, available only during a managed job run."""
+        if self._output_dir is None:
+            raise RuntimeError("output_dir is only available during a managed job run")
+        return self._output_dir
+
+    def run(self):
+        # Reject repeat execution before any destructive output cleanup.
+        if self._frozen:
+            raise RuntimeError('Running a segment twice is forbidden')
+        target = self._result_target()
+        if target is None:
+            return super().run()
+
+        self._require_output_lease()
+        self.result_dir = str(target)
+        local_root = Path(self.rig.config._APP_DATA_DIR) / 'automation_tmp'
+        local_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='job-', dir=local_root) as temporary:
+            self._output_dir = Path(temporary)
+            try:
+                self._require_output_lease()
+                if target.exists():
+                    if not target.is_dir():
+                        raise NotADirectoryError(f'Job output target is not a directory: {target}')
+                    self.log_notice(f'Removing previous job outputs: {target}')
+                    shutil.rmtree(target)
+                self._require_output_lease()
+                super().run()
+                self._publish_outputs(target)
+            finally:
+                self._output_dir = None
+
+    def _result_target(self):
+        """Return the final directory, or None for unmanaged output scopes."""
+        return None
+
+    def _job_result_directory(self, mouse_id, session_id=None):
+        """Build a narrowly scoped target safe for recursive rerun cleanup."""
+        jobid = type(self).slug or type(self).__name__
+        identifiers = [mouse_id, jobid]
+        if session_id is not None:
+            identifiers.append(session_id)
+        for value in identifiers:
+            if (not isinstance(value, str) or not value or value in ('.', '..')
+                    or any(char in value for char in '<>:"/\\|?*')
+                    or any(ord(char) < 32 for char in value)
+                    or value.endswith((' ', '.')) or PureWindowsPath(value).is_reserved()):
+                raise ValueError(f'Invalid job output path component: {value!r}')
+
+        data_dir = self.rig.config.get('lampyr.mice_directory')
+        if not data_dir:
+            raise ValueError('lampyr.mice_directory is required for job outputs')
+        root = Path(data_dir).resolve()
+        parts = [mouse_id, 'lampyr_automatedanalysis']
+        if session_id is not None:
+            parts.append(session_id)
+        parts.append(jobid)
+        target = root
+        for part in parts:
+            target = target / part
+            # Never follow links/junctions into another job's files for cleanup.
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0)
+                    & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
+                raise ValueError(f'Job output paths cannot contain links: {target}')
+        return target
+
+    def _require_output_lease(self):
+        lease = getattr(self.parent, '_joblease', None)
+        if lease is None or lease.lost:
+            raise RuntimeError('A valid automation reservation is required for job outputs')
+
+    def _publish_outputs(self, target):
+        """Copy locally generated outputs, then rename on the destination volume."""
+        self._require_output_lease()
+        manifest_name = '_lampyr_manifest.json'
+        if (self.output_dir / manifest_name).exists():
+            raise ValueError(f'{manifest_name} is reserved for output publication metadata')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+                prefix=f'.{target.name}-publish-', dir=target.parent) as temporary:
+            staged = Path(temporary) / 'outputs'
+            shutil.copytree(self.output_dir, staged)
+            manifest = {
+                'jobid': type(self).slug or type(self).__name__,
+                'version': type(self).version,
+                'job_class': type(self).__name__,
+                'automation_session_id': self.session.uniquesessionid,
+                'source_mouse_id': getattr(self, 'source_mouse_id', None),
+                'source_session_id': getattr(self, 'source_session_id', None),
+                'completed_at': datetime.now(timezone.utc).isoformat(),
+                'files': sorted(path.relative_to(staged).as_posix()
+                                for path in staged.rglob('*') if path.is_file()),
+            }
+            (staged / manifest_name).write_text(
+                json.dumps(manifest, indent=2), encoding='utf-8')
+            self._require_output_lease()
+            staged.rename(target)
     
 @dataclass
 class ColonyJob(Job):
@@ -267,6 +418,9 @@ class ColonyJob(Job):
         super()._configure()
         self._dump_exclusions += ['colony']
 
+    def _result_target(self):
+        return self._job_result_directory('AUTOMATION')
+
 @dataclass
 class SessionJob(Job):
     """Analyze source_session while recording execution in the inherited session.
@@ -278,9 +432,26 @@ class SessionJob(Job):
     source_mouse_id: str = None
     source_session_id: str = None
 
+    @classmethod
+    def is_valid_session(cls, metadata: dict) -> bool:
+        """Accept/reject copied history metadata before reservation or loading.
+
+        Return True to run or False to skip without changing completion markers.
+        The dict includes mouseid/sessionid plus recorded history fields such as
+        rootslug, starttime, year/month/day, and counters when present. Missing
+        metadata must not be inferred from current mouse settings. Exceptions are logged
+        and skip only this job/session for the pass; aborts still propagate.
+        """
+        return True
+
     def _configure(self):
         super()._configure()
         self._dump_exclusions += ['source_session']
+
+    def _result_target(self):
+        if self.source_session_id is None:
+            raise ValueError('Session job outputs require a source_session_id')
+        return self._job_result_directory(self.source_mouse_id, self.source_session_id)
 
 @dataclass
 class ArbitraryJob(Job):
@@ -288,5 +459,6 @@ class ArbitraryJob(Job):
 
     There is no durable completion tracking or exclusion against colony/session
     jobs. Do not use this scope for work requiring those data-access guarantees.
+    Managed output_dir/publication is not defined for this scope.
     """
     pass

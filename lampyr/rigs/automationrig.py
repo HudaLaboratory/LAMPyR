@@ -1,5 +1,6 @@
 """Hardware-free automation rig and automation-only components."""
 
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import math
@@ -115,7 +116,7 @@ class SessionJobTracker(Component):
         else:
             config = Config(sync=False)
         config.set("lampyr.enable_saveload_failsafe", False)
-        self.colony = Colony(config=config)
+        self.colony = Colony(config=config, keep="none", skip_bad_sessions=False)
         self.coordination = coordination
         self.runs_dir = coordination.automation_dir / ".runs"
 
@@ -127,16 +128,26 @@ class SessionJobTracker(Component):
         is invalid when its recorded version is older than the requested one
         (i.e. the job's version has since been incremented).
         """
-        all_sessions = sorted(
-            (mid, sid)
-            for mid in self.colony.mice.get_mice()
-            for sid in self.colony.sessions.retrieve(mid)
-        )
-        return [
-            (mid, sid)
-            for mid, sid in all_sessions
-            if not self._is_run_through(sid, jobs)
-        ]
+        return [(mid, sid) for mid, sid, _ in self.candidate_session_metadata(jobs)]
+
+    def candidate_session_metadata(self, jobs):
+        """Return ``(mouse_id, session_id, metadata)`` for unfinished sessions.
+
+        Metadata comes from mouse history, not full session files. The existing
+        candidate_sessions() API remains available when only IDs are needed.
+        """
+        all_sessions = []
+        for entry in self.colony.sessions().entries():
+            metadata = deepcopy(entry)
+            mouse_id = metadata['mouseid']
+            session_id = self.colony._sessionid(metadata)
+            if session_id is None:
+                continue
+            metadata['sessionid'] = session_id
+            all_sessions.append((mouse_id, session_id, metadata))
+        all_sessions.sort(key=lambda candidate: candidate[:2])
+        return [(mid, sid, metadata) for mid, sid, metadata in all_sessions
+                if not self._is_run_through(sid, jobs)]
 
     def pending_jobs(self, jobs, session_id):
         """Return job/version pairs still needing work on one session."""
