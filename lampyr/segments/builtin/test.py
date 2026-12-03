@@ -118,3 +118,4 @@ class LaserTest(Trial):
         self.log_notice('LASER OFF')
         self.rig.laser.stop()
         self.wait(2)
+        
