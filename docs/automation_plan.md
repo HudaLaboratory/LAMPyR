@@ -119,9 +119,13 @@ not a current validation result.
   a failed rerun does not retain the previous successful result directory.
 - Arbitrary jobs keep the normal segment lifecycle without automatic output
   directories/publication. Their output location remains undefined.
-- Dummy jobs in `run_automation.py` still only log; successful runs publish the
-  framework manifest even with no user-generated files. Existing completion
-  markers still apply; increment an example's version to exercise a fresh run.
+- Example jobs in `run_automation.py` explicitly write `result.json` into
+  `output_dir` and return the same dict (return values alone are not persisted).
+  Both colony examples write a small job-identifying object. The session example
+  accepts finite, non-negative history durations <= 2 minutes and writes only
+  `{"session_name": "<source_session_id>"}`. Missing/invalid duration metadata
+  follows the logged validation-error policy. Example versions are now 2 so old
+  version-1 completion markers do not suppress the changed examples.
 
 ### Colony analysis interface
 - `lampyr.analysis.colony` now contains the query-based implementation formerly
