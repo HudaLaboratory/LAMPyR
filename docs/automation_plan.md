@@ -26,6 +26,18 @@ not a current validation result.
   (`acquire_colony` / `acquire_session` / `acquire_arbitrary`).
 - `SessionJobTracker` — colony discovery + `candidate_sessions(jobs)` filtering
   (version-aware) + `mark_completed(jobid, version, session_id)`.
+- `ColonyJobTracker` — `pending_jobs(jobs)` accepts
+  `(jobid, version, interval_seconds)` triples; `mark_completed(jobid, version)`
+  stores the version and UTC `completed_at` timestamp atomically under
+  `AUTOMATION/.runs/colony/<encoded_job_id>.json`.
+  - `ColonyJob.interval_seconds = None` (default): once per UTC calendar day.
+  - A finite positive interval (seconds): eligible after that duration since
+    successful completion. An increased job version makes the job pending again.
+  - Missing, malformed, or stale completion markers leave the job pending.
+  - `AutomationRig` exposes this component as `rig.colonyjobtracker`.
+- `AutomationSegment.request_newjob()` filters completed colony jobs and rechecks
+  completion after acquiring their reservation. It still does not execute jobs
+  or mark them completed.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -63,8 +75,10 @@ not a current validation result.
 
 2. **Finish job-scope semantics**
    - Session jobs have versioned completion markers and reservation filtering.
-   - Colony jobs currently have no durable completion tracking and may be yielded
-     again on a later pass. Decide how they complete/retry.
+   - Colony jobs have versioned, daily UTC/interval completion tracking. Wire
+     completion marking into successful execution, and decide the wait/retry
+     behavior while colony reservations block work. `ColonyLockActive` currently
+     propagates to the caller; the iterator does not wait automatically.
    - Arbitrary jobs are classified but not executed; implement them or explicitly
      defer/remove the scope.
 
@@ -78,7 +92,8 @@ not a current validation result.
 ## Key files
 - `lampyr/rigs/abstract.py` — `AbstractHardwareRig`, `AbstractService`, `NullRig`
 - `lampyr/rigs/services.py` — `AutomationCoordinationService`, `Lease`
-- `lampyr/rigs/automationrig.py` — `AutomationRig`, `JobReservation`, `SessionJobTracker`
+- `lampyr/rigs/automationrig.py` — `AutomationRig`, `JobReservation`,
+  `ColonyJobTracker`, `SessionJobTracker`
 - `lampyr/rigs/banditrig.py` — `BanditRig` (CONFIGURATION/CALIBRATION, calibrate)
 - `lampyr/managers/hardware.py` — `RigManager` (generic connect/calibrate)
 - `lampyr/config.py` — `sync=False`, `readonly_copy`, `rigconfig`
