@@ -2,7 +2,16 @@
 
 Status: **rig setup refactor complete** — `RigManager` is generic, and both
 `NullRig` and `AutomationRig` have manager-level connect/calibrate smoke tests.
-The full test suite passes (**146 tests**).
+The last recorded full-suite result was **146 passing tests**; this is historical,
+not a current validation result.
+
+## Validation policy
+
+- **No AI-written tests.** Test authoring is reserved for human contributors.
+- AI assistants may inspect code and use agreed manual checks for validation;
+  they must not add or rewrite tests.
+- Report what was actually checked and any validation limits. Existing test
+  coverage or historical results do not establish end-to-end readiness.
 
 ---
 
