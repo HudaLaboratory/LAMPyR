@@ -35,13 +35,25 @@ not a current validation result.
     successful completion. An increased job version makes the job pending again.
   - Missing, malformed, or stale completion markers leave the job pending.
   - `AutomationRig` exposes this component as `rig.colonyjobtracker`.
-- `AutomationSegment.request_newjob()` filters completed colony jobs and rechecks
-  completion after acquiring their reservation. It yields colony, arbitrary, then
-  session job classes while holding the appropriate reservation.
-- `AutomationSegment.execute()` instantiates each yielded job with `parent=self`,
-  calls its `run()`, and deletes the local instance before advancing. It closes
-  the iterator on failure/abort so reservations are released. Completion markers
-  are not yet written automatically.
+- `AutomationSegment.request_newjob()` filters completed jobs and rechecks
+  completion after acquiring their reservation. It yields initialized colony,
+  arbitrary, then session job instances with `parent=self` while holding the
+  appropriate reservation.
+  - Colony jobs receive a separate `colony` handle using a non-syncing config
+    snapshot with failsafe publication disabled, isolating tracker query state.
+  - Session jobs receive `source_session`, loaded once under the session lease
+    and shared as read-only input across its pending jobs, plus saved provenance
+    fields `source_mouse_id` and `source_session_id`.
+  - `job.session` remains the automation recording session. Analysis objects are
+    excluded from dumps; the iterator releases input references and reservations
+    on completion, close, or initialization/execution failure.
+- `AutomationSegment.execute()` calls each yielded instance's `run()`, rechecks
+  the lease, and marks successful colony/session jobs complete before deleting
+  the local instance and advancing. Arbitrary jobs have no completion marker.
+  Exceptions, aborts, and detected lease loss skip completion marking; the
+  iterator is closed so reservations are released. Jobs must persist required
+  analysis outputs before `run()` returns successfully; the automation recording
+  session is saved separately during shutdown.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -72,19 +84,18 @@ not a current validation result.
 
 ## Remaining
 
-1. **Finish job data handoff and completion marking**
-   - The execution loop runs jobs as child segments, inheriting the automation
-     run's mouse/session context. It does not yet load target analysis data;
-     session target IDs remain available on the parent as `_mouseid`/`_sessionid`.
-   - Define how jobs receive session/colony data and return or persist analysis
-     results; call `mark_completed` only after successful execution and result
-     persistence.
+1. **Implement real analysis result persistence**
+   - Jobs receive colony/source-session inputs and run as child segments,
+     inheriting the automation run's mouse/session context for recording.
+   - Implement analysis-specific output persistence inside jobs before successful
+     return. Completion marking is automatic after `run()` and a lease check;
+     it does not wait for the automation recording session to be saved.
 
 2. **Finish job-scope semantics**
    - Session jobs have versioned completion markers and reservation filtering.
-   - Colony jobs have versioned, daily UTC/interval completion tracking. Wire
-     completion marking into successful execution, and decide the wait/retry
-     behavior while colony reservations block work. `ColonyLockActive` currently
+   - Colony jobs have versioned, daily UTC/interval completion tracking and
+     automatic completion marking after successful execution. Decide the
+     wait/retry behavior while colony reservations block work. `ColonyLockActive` currently
      propagates to the caller; the iterator does not wait automatically.
    - Arbitrary jobs run once per iterator pass under independent reservations
      keyed by slug/class name, with no completion tracking. They do not exclude
