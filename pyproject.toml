@@ -14,6 +14,7 @@ dependencies = [
     "pandas",
     "h5py",
     "requests",
+    "sounddevice"
 ]
 readme = ""
 requires-python = ">=3.10"
